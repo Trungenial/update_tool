@@ -727,6 +727,8 @@ try {
     $updBatPatched = $updBatTemplate `
         -replace '(?m)^set\s+"TARGET_ROOT=[^"\r\n]*"', ('set "TARGET_ROOT={0}"' -f $s22.Target) `
         -replace '(?m)^set\s+"UPDATE_ROOT=[^"\r\n]*"', ('set "UPDATE_ROOT={0}"' -f $s22.Update) `
+        -replace '(?m)^set\s+"LOG_DIR=[^"\r\n]*"', 'set "LOG_DIR="' `
+        -replace '(?m)^set\s+"QUIET_FLAG=[^"\r\n]*"', 'set "QUIET_FLAG="' `
         -replace '(?m)^set\s+"DRY_RUN_FLAG=[^"\r\n]*"', 'set "DRY_RUN_FLAG=-DryRun"'
     $updBatTestPath = Join-Path $batWorkDir 'Run-Update.bat'
     [System.IO.File]::WriteAllText($updBatTestPath, $updBatPatched, $utf8NoBomEnc)
@@ -735,6 +737,8 @@ try {
     $revBatPatched = $revBatTemplate `
         -replace '(?m)^set\s+"TARGET_ROOT=[^"\r\n]*"', ('set "TARGET_ROOT={0}"' -f $s22.Target) `
         -replace '(?m)^set\s+"UPDATE_ROOT=[^"\r\n]*"', ('set "UPDATE_ROOT={0}"' -f $s22.Update) `
+        -replace '(?m)^set\s+"LOG_DIR=[^"\r\n]*"', 'set "LOG_DIR="' `
+        -replace '(?m)^set\s+"QUIET_FLAG=[^"\r\n]*"', 'set "QUIET_FLAG="' `
         -replace '(?m)^set\s+"MANIFEST_PATH=[^"\r\n]*"', 'set "MANIFEST_PATH="' `
         -replace '(?m)^set\s+"BACKUP_TIMESTAMP=[^"\r\n]*"', 'set "BACKUP_TIMESTAMP="' `
         -replace '(?m)^set\s+"KEEP_BACKUP_FLAG=[^"\r\n]*"', 'set "KEEP_BACKUP_FLAG="' `
@@ -750,7 +754,7 @@ try {
 
     # 22a: LIVE Update file nhị phân 64KB -> 80KB
     $r22LiveUp = Invoke-ScriptChildProcess -ScriptPath $DeployScript -Arguments @('-TargetRoot', "`"$($s22.Target)`"", '-UpdateRoot', "`"$($s22.Update)`"") -StdinLine 'YES'
-    $s22Bk = Get-ChildItem -LiteralPath $s22.Target -Filter 'module_bk_*.dll' -File | Select-Object -First 1
+    $s22Bk = Get-ChildItem -LiteralPath $s22.Target -Filter 'module.dll_bk_*.bak' -File | Select-Object -First 1
     $s22BinOk = ($r22LiveUp.ExitCode -eq 0) -and ($null -ne $s22Bk) -and
                 ((Get-FileSha256Hex -Path $s22Bk.FullName) -eq $v1Sha) -and
                 ((Get-FileSha256Hex -Path $s22BinTarget) -eq $v2Sha)
@@ -789,7 +793,7 @@ try {
         $iisLockStream.Dispose()
     }
 
-    $s23OrphanBk = @(Get-ChildItem -LiteralPath $s23.Target -Filter 'iis_locked_bk_*' -File)
+    $s23OrphanBk = @(Get-ChildItem -LiteralPath $s23.Target -Filter 'iis_locked*_bk_*' -File)
     $s23Ok = ($r23.ExitCode -eq 3) -and
              ([System.IO.File]::ReadAllText((Join-Path $s23.Target 'iis_locked.dll')) -eq 'IIS_V1_ORIGINAL') -and
              ([System.IO.File]::ReadAllText((Join-Path $s23.Target 'sibling_ok.txt')) -eq 'SIB_V2') -and
@@ -875,6 +879,8 @@ try {
     $s26UpdBatText = ([System.IO.File]::ReadAllText((Join-Path $ScriptDir 'Run-Update.bat'), $utf8NoBomEnc26)) `
         -replace '(?m)^set\s+"TARGET_ROOT=[^"\r\n]*"', ('set "TARGET_ROOT={0}\"' -f $s26.Target) `
         -replace '(?m)^set\s+"UPDATE_ROOT=[^"\r\n]*"', ('set "UPDATE_ROOT={0}\"' -f $s26.Update) `
+        -replace '(?m)^set\s+"LOG_DIR=[^"\r\n]*"', 'set "LOG_DIR="' `
+        -replace '(?m)^set\s+"QUIET_FLAG=[^"\r\n]*"', 'set "QUIET_FLAG="' `
         -replace '(?m)^set\s+"DRY_RUN_FLAG=[^"\r\n]*"', 'set "DRY_RUN_FLAG=-DryRun"'
     $s26UpdBatPath = Join-Path $s26BatDir 'Run-Update.bat'
     [System.IO.File]::WriteAllText($s26UpdBatPath, $s26UpdBatText, $utf8NoBomEnc26)
@@ -882,6 +888,8 @@ try {
     $s26RevBatText = ([System.IO.File]::ReadAllText((Join-Path $ScriptDir 'Run-Revert.bat'), $utf8NoBomEnc26)) `
         -replace '(?m)^set\s+"TARGET_ROOT=[^"\r\n]*"', ('set "TARGET_ROOT={0}\"' -f $s26.Target) `
         -replace '(?m)^set\s+"UPDATE_ROOT=[^"\r\n]*"', ('set "UPDATE_ROOT={0}\"' -f $s26.Update) `
+        -replace '(?m)^set\s+"LOG_DIR=[^"\r\n]*"', 'set "LOG_DIR="' `
+        -replace '(?m)^set\s+"QUIET_FLAG=[^"\r\n]*"', 'set "QUIET_FLAG="' `
         -replace '(?m)^set\s+"MANIFEST_PATH=[^"\r\n]*"', ('set "MANIFEST_PATH={0}\"' -f $s26CustomManifest) `
         -replace '(?m)^set\s+"BACKUP_TIMESTAMP=[^"\r\n]*"', 'set "BACKUP_TIMESTAMP="' `
         -replace '(?m)^set\s+"KEEP_BACKUP_FLAG=[^"\r\n]*"', 'set "KEEP_BACKUP_FLAG="' `
@@ -1077,6 +1085,164 @@ try {
     $r30bRev = Invoke-ScriptChildProcess -ScriptPath $RevertScript -Arguments @('-TargetRoot', "`"$slashTarget`"", '-UpdateRoot', "`"$slashUpdate`"") -StdinLine 'YES'
     $s30bOk = ($r30bUp.ExitCode -eq 0) -and ($r30bRev.ExitCode -eq 0) -and ([System.IO.File]::ReadAllText((Join-Path $s30b.Target 'dot.txt')) -eq 'DOT_V1')
     Assert-Condition -Condition $s30bOk -TestName "S30b: Chuẩn hóa chính xác đường dẫn dùng '/' và '..' cho cả Update và Revert"
+
+    # ==========================================================================
+    # KỊCH BẢN 31: BACKUP ĐỔI ĐUÔI AN TOÀN CHO .DLL / .CONFIG / .CS / .VB / .COMPILED & COLLISION
+    # ==========================================================================
+    $s31 = New-IsolatedSandbox -Name 'Scenario31_DllBackupRename'
+    Write-TestFile -Path (Join-Path $s31.Target 'bin\Fast.Core.dll') -Content 'DLL_V1'
+    Write-TestFile -Path (Join-Path $s31.Target 'Web.config') -Content 'CFG_V1'
+    Write-TestFile -Path (Join-Path $s31.Target 'App_Code\Helper.cs') -Content 'CS_V1'
+    Write-TestFile -Path (Join-Path $s31.Target 'bin\App.compiled') -Content 'CMP_V1'
+    Write-TestFile -Path (Join-Path $s31.Target 'App_Data\fcnac.f') -Content 'F_V1'
+
+    Write-TestFile -Path (Join-Path $s31.Update 'bin\Fast.Core.dll') -Content 'DLL_V2'
+    Write-TestFile -Path (Join-Path $s31.Update 'Web.config') -Content 'CFG_V2'
+    Write-TestFile -Path (Join-Path $s31.Update 'App_Code\Helper.cs') -Content 'CS_V2'
+    Write-TestFile -Path (Join-Path $s31.Update 'bin\App.compiled') -Content 'CMP_V2'
+    Write-TestFile -Path (Join-Path $s31.Update 'App_Data\fcnac.f') -Content 'F_V2'
+
+    $r31a = Invoke-ScriptChildProcess -ScriptPath $DeployScript -Arguments @('-TargetRoot', "`"$($s31.Target)`"", '-UpdateRoot', "`"$($s31.Update)`"") -StdinLine 'YES'
+    # Chạy lần 2 cùng phút để kiểm tra collision chống trùng tên cho .dll
+    Write-TestFile -Path (Join-Path $s31.Update 'bin\Fast.Core.dll') -Content 'DLL_V3'
+    $r31b = Invoke-ScriptChildProcess -ScriptPath $DeployScript -Arguments @('-TargetRoot', "`"$($s31.Target)`"", '-UpdateRoot', "`"$($s31.Update)`"") -StdinLine 'YES'
+
+    $binDlls = @(Get-ChildItem -LiteralPath (Join-Path $s31.Target 'bin') -Filter '*.dll' -File)
+    $binDllBackups = @(Get-ChildItem -LiteralPath (Join-Path $s31.Target 'bin') -Filter 'Fast.Core.dll_bk_*.bak' -File)
+    $cfgBackups = @(Get-ChildItem -LiteralPath $s31.Target -Filter 'Web.config_bk_*.bak' -File)
+    $csBackups = @(Get-ChildItem -LiteralPath (Join-Path $s31.Target 'App_Code') -Filter 'Helper.cs_bk_*.bak' -File)
+    $fBackups = @(Get-ChildItem -LiteralPath (Join-Path $s31.Target 'App_Data') -Filter 'fcnac_bk_*.f' -File)
+
+    $s31aOk = ($r31a.ExitCode -eq 0) -and ($r31b.ExitCode -eq 0) -and
+              ($binDlls.Count -eq 1) -and ($binDllBackups.Count -eq 2) -and
+              ($cfgBackups.Count -eq 2) -and ($csBackups.Count -eq 2) -and ($fBackups.Count -eq 2)
+    Assert-Condition -Condition $s31aOk -TestName "S31a: Backup .dll/.config/.cs đổi đuôi thành <File>_bk_<ts>.bak (Win32 *.dll chỉ khớp 1 file), file .f giữ nguyên đuôi"
+
+    # Revert 2 lần qua Manifest -> về đúng V1
+    $r31Rev1 = Invoke-ScriptChildProcess -ScriptPath $RevertScript -Arguments @('-TargetRoot', "`"$($s31.Target)`"", '-UpdateRoot', "`"$($s31.Update)`"") -StdinLine 'YES'
+    $r31Rev2 = Invoke-ScriptChildProcess -ScriptPath $RevertScript -Arguments @('-TargetRoot', "`"$($s31.Target)`"", '-UpdateRoot', "`"$($s31.Update)`"") -StdinLine 'YES'
+    $s31bOk = ($r31Rev1.ExitCode -eq 0) -and ($r31Rev2.ExitCode -eq 0) -and
+              ([System.IO.File]::ReadAllText((Join-Path $s31.Target 'bin\Fast.Core.dll')) -eq 'DLL_V1') -and
+              ([System.IO.File]::ReadAllText((Join-Path $s31.Target 'Web.config')) -eq 'CFG_V1') -and
+              ([System.IO.File]::ReadAllText((Join-Path $s31.Target 'App_Code\Helper.cs')) -eq 'CS_V1') -and
+              (@(Get-ChildItem -LiteralPath (Join-Path $s31.Target 'bin') -Filter '*_bk_*' -File).Count -eq 0)
+    Assert-Condition -Condition $s31bOk -TestName "S31b: Revert 2 tầng qua Manifest khôi phục chính xác Fast.Core.dll, Web.config, Helper.cs về V1 và dọn sạch backup"
+
+    # ==========================================================================
+    # KỊCH BẢN 32: FALLBACK TIMESTAMP SCAN CHO FILE BACKUP ĐỔI ĐUÔI (.DLL & .CONFIG)
+    # ==========================================================================
+    $s32 = New-IsolatedSandbox -Name 'Scenario32_DllFallbackRevert'
+    Write-TestFile -Path (Join-Path $s32.Target 'bin\Api.dll') -Content 'API_DLL_V1'
+    Write-TestFile -Path (Join-Path $s32.Target 'Web.config') -Content 'API_CFG_V1'
+    Write-TestFile -Path (Join-Path $s32.Update 'bin\Api.dll') -Content 'API_DLL_V2'
+    Write-TestFile -Path (Join-Path $s32.Update 'Web.config') -Content 'API_CFG_V2'
+
+    $null = Invoke-ScriptChildProcess -ScriptPath $DeployScript -Arguments @('-TargetRoot', "`"$($s32.Target)`"", '-UpdateRoot', "`"$($s32.Update)`"") -StdinLine 'YES'
+    # Xóa toàn bộ Manifest để ép Revert dùng Fallback Timestamp Scan
+    Get-ChildItem -LiteralPath $s32.Root -Filter 'UpdateManifest_*.json' -File | Remove-Item -Force
+
+    $r32Rev = Invoke-ScriptChildProcess -ScriptPath $RevertScript -Arguments @('-TargetRoot', "`"$($s32.Target)`"", '-UpdateRoot', "`"$($s32.Update)`"") -StdinLine 'YES'
+    $s32Ok = ($r32Rev.ExitCode -eq 0) -and
+             ([System.IO.File]::ReadAllText((Join-Path $s32.Target 'bin\Api.dll')) -eq 'API_DLL_V1') -and
+             ([System.IO.File]::ReadAllText((Join-Path $s32.Target 'Web.config')) -eq 'API_CFG_V1') -and
+             (@(Get-ChildItem -LiteralPath $s32.Target -Recurse -Filter '*_bk_*' -File).Count -eq 0)
+    Assert-Condition -Condition $s32Ok -TestName "S32: Fallback Timestamp Scan (không có Manifest) khôi phục chính xác Api.dll_bk_* và Web.config_bk_*"
+
+    # ==========================================================================
+    # KỊCH BẢN 33: -LogDir CẤU TRÚC KIỂU GIT (yyyy-MM + history.log) & REVERT KHÔNG CẦN UPDATEROOT
+    # ==========================================================================
+    $s33 = New-IsolatedSandbox -Name 'Scenario33_LogDirAndNoUpdateRoot'
+    $s33LogDir = Join-Path $s33.Root 'HiddenHistory'
+    Write-TestFile -Path (Join-Path $s33.Target 'app.f') -Content 'APP_V1'
+    Write-TestFile -Path (Join-Path $s33.Update 'app.f') -Content 'APP_V2'
+    Write-TestFile -Path (Join-Path $s33.Update 'Sub\new.f') -Content 'NEW_V2'
+
+    $r33Up = Invoke-ScriptChildProcess -ScriptPath $DeployScript -Arguments @('-TargetRoot', "`"$($s33.Target)`"", '-UpdateRoot', "`"$($s33.Update)`"", '-LogDir', "`"$s33LogDir`"") -StdinLine 'YES'
+    # Xóa sạch thư mục UpdateRoot như sau khi cập nhật xong trên máy khách
+    Remove-Item -LiteralPath $s33.Update -Recurse -Force
+
+    $s33HistFiles = @(Get-ChildItem -LiteralPath $s33LogDir -Recurse -Filter 'history.log' -File)
+    $s33HistText1 = if ($s33HistFiles.Count -eq 1) { [System.IO.File]::ReadAllText($s33HistFiles[0].FullName, [System.Text.Encoding]::UTF8) } else { '' }
+    $s33MonthDirs = @(Get-ChildItem -LiteralPath $s33LogDir -Recurse -Directory | Where-Object { $_.Name -match '^\d{4}-\d{2}$' })
+
+    # Revert chỉ truyền -TargetRoot và -LogDir (KHÔNG truyền -UpdateRoot!)
+    $r33Rev = Invoke-ScriptChildProcess -ScriptPath $RevertScript -Arguments @('-TargetRoot', "`"$($s33.Target)`"", '-LogDir', "`"$s33LogDir`"") -StdinLine 'YES'
+    $s33HistText2 = if ($s33HistFiles.Count -eq 1) { [System.IO.File]::ReadAllText($s33HistFiles[0].FullName, [System.Text.Encoding]::UTF8) } else { '' }
+
+    $s33Ok = ($r33Up.ExitCode -eq 0) -and ($r33Rev.ExitCode -eq 0) -and
+             ($s33MonthDirs.Count -eq 1) -and ($s33HistText1 -match '\| UPDATE \|') -and ($s33HistText2 -match '\| REVERT \|') -and
+             ([System.IO.File]::ReadAllText((Join-Path $s33.Target 'app.f')) -eq 'APP_V1') -and
+             (-not (Test-Path -LiteralPath (Join-Path $s33.Target 'Sub\new.f')))
+    Assert-Condition -Condition $s33Ok -TestName "S33: -LogDir tạo cấu trúc <TargetKey>\yyyy-MM\ + history.log và Revert thành công khi UpdateRoot đã bị xóa"
+
+    # ==========================================================================
+    # KỊCH BẢN 34: CHẾ ĐỘ -Quiet (PREVIEW DRY-RUN GỌN TRÊN MÀN HÌNH, LOG FILE VẪN ĐẦY ĐỦ)
+    # ==========================================================================
+    $s34 = New-IsolatedSandbox -Name 'Scenario34_QuietPreview'
+    $s34LogDir = Join-Path $s34.Root 'QuietLogs'
+    Write-TestFile -Path (Join-Path $s34.Target 'bin\Lib.dll') -Content 'Q_V1'
+    Write-TestFile -Path (Join-Path $s34.Update 'bin\Lib.dll') -Content 'Q_V2'
+    Write-TestFile -Path (Join-Path $s34.Update 'extra.xml') -Content 'Q_NEW'
+
+    $r34Dry = Invoke-ScriptChildProcess -ScriptPath $DeployScript -Arguments @('-TargetRoot', "`"$($s34.Target)`"", '-UpdateRoot', "`"$($s34.Update)`"", '-LogDir', "`"$s34LogDir`"", '-Quiet', '-DryRun')
+    $s34LogFile = Get-ChildItem -LiteralPath $s34LogDir -Recurse -Filter 'UpdateLog_*.txt' -File | Select-Object -First 1
+    $s34LogText = if ($null -ne $s34LogFile) { [System.IO.File]::ReadAllText($s34LogFile.FullName, [System.Text.Encoding]::UTF8) } else { '' }
+
+    $s34Ok = ($r34Dry.ExitCode -eq 0) -and
+             ($r34Dry.StdOut -match '\[DRY-RUN\] Target:') -and
+             ($r34Dry.StdOut -match '\[UPD\] bin\\Lib\.dll') -and
+             ($r34Dry.StdOut -match '\[NEW\] extra\.xml') -and
+             ($r34Dry.StdOut -notmatch 'PRODUCTION FILE UPDATER - EXECUTION LOG') -and
+             ($s34LogText -match 'PRODUCTION FILE UPDATER - EXECUTION LOG') -and
+             ($s34LogText -match '\[DRY-RUN\]')
+    Assert-Condition -Condition $s34Ok -TestName "S34: Chế độ -Quiet hiện preview [UPD]/[NEW] gọn trên màn hình, ẩn banner lớn nhưng vẫn ghi đủ log ra file"
+
+    # ==========================================================================
+    # KỊCH BẢN 35: -ListHistory HIỂN THỊ DANH SÁCH LỊCH SỬ UPDATE GIỐNG GIT LOG
+    # ==========================================================================
+    $s35 = New-IsolatedSandbox -Name 'Scenario35_ListHistory'
+    $s35LogDir = Join-Path $s35.Root 'HistLogs'
+    Write-TestFile -Path (Join-Path $s35.Target 'h.txt') -Content 'H_V1'
+    Write-TestFile -Path (Join-Path $s35.Update 'h.txt') -Content 'H_V2'
+    $null = Invoke-ScriptChildProcess -ScriptPath $DeployScript -Arguments @('-TargetRoot', "`"$($s35.Target)`"", '-UpdateRoot', "`"$($s35.Update)`"", '-LogDir', "`"$s35LogDir`"", '-Quiet') -StdinLine 'YES'
+    Start-Sleep -Milliseconds 1100
+    Write-TestFile -Path (Join-Path $s35.Update 'h.txt') -Content 'H_V3'
+    Write-TestFile -Path (Join-Path $s35.Update 'h2.txt') -Content 'H2_V3'
+    $null = Invoke-ScriptChildProcess -ScriptPath $DeployScript -Arguments @('-TargetRoot', "`"$($s35.Target)`"", '-UpdateRoot', "`"$($s35.Update)`"", '-LogDir', "`"$s35LogDir`"", '-Quiet') -StdinLine 'YES'
+
+    $r35Hist = Invoke-ScriptChildProcess -ScriptPath $RevertScript -Arguments @('-TargetRoot', "`"$($s35.Target)`"", '-LogDir', "`"$s35LogDir`"", '-ListHistory')
+    $s35Ok = ($r35Hist.ExitCode -eq 0) -and ($r35Hist.StdOut -match '2 active') -and ($r35Hist.StdOut -match '\[1\].*2 file.*Moi nhat') -and ($r35Hist.StdOut -match '\[2\].*1 file')
+    Assert-Condition -Condition $s35Ok -TestName "S35: -ListHistory liệt kê đúng 2 lần update còn hiệu lực theo thứ tự mới nhất trước"
+
+    # ==========================================================================
+    # KỊCH BẢN 36: TÁCH BIỆT LỊCH SỬ ĐA ỨNG DỤNG (WEB VS FASTAPISERVICE) TRONG CÙNG -LogDir
+    # ==========================================================================
+    $s36Root = Join-Path $TestRoot 'Scenario36_MultiApp'
+    $s36LogDir = Join-Path $s36Root 'SharedHistory'
+    $s36WebTarget = Join-Path $s36Root 'FastBusinessOnline'
+    $s36ApiTarget = Join-Path $s36Root 'FastAPIService'
+    $s36WebUpdate = Join-Path $s36Root 'Pkg\Web'
+    $s36ApiUpdate = Join-Path $s36Root 'Pkg\FastAPIService'
+    foreach ($d in @($s36WebTarget, $s36ApiTarget, $s36WebUpdate, $s36ApiUpdate)) { [void][System.IO.Directory]::CreateDirectory($d) }
+
+    Write-TestFile -Path (Join-Path $s36WebTarget 'App_Data\w.f') -Content 'WEB_V1'
+    Write-TestFile -Path (Join-Path $s36ApiTarget 'bin\api.dll') -Content 'API_V1'
+    Write-TestFile -Path (Join-Path $s36WebUpdate 'App_Data\w.f') -Content 'WEB_V2'
+    Write-TestFile -Path (Join-Path $s36ApiUpdate 'bin\api.dll') -Content 'API_V2'
+
+    $null = Invoke-ScriptChildProcess -ScriptPath $DeployScript -Arguments @('-TargetRoot', "`"$s36WebTarget`"", '-UpdateRoot', "`"$s36WebUpdate`"", '-LogDir', "`"$s36LogDir`"", '-Quiet') -StdinLine 'YES'
+    $null = Invoke-ScriptChildProcess -ScriptPath $DeployScript -Arguments @('-TargetRoot', "`"$s36ApiTarget`"", '-UpdateRoot', "`"$s36ApiUpdate`"", '-LogDir', "`"$s36LogDir`"", '-Quiet') -StdinLine 'YES'
+
+    # Chỉ Revert FastAPIService -> Web phải giữ nguyên WEB_V2 và manifest Web vẫn còn active
+    $r36RevApi = Invoke-ScriptChildProcess -ScriptPath $RevertScript -Arguments @('-TargetRoot', "`"$s36ApiTarget`"", '-LogDir', "`"$s36LogDir`"", '-Quiet') -StdinLine 'YES'
+    $r36WebHist = Invoke-ScriptChildProcess -ScriptPath $RevertScript -Arguments @('-TargetRoot', "`"$s36WebTarget`"", '-LogDir', "`"$s36LogDir`"", '-ListHistory')
+    $s36SubDirs = @(Get-ChildItem -LiteralPath $s36LogDir -Directory)
+
+    $s36Ok = ($r36RevApi.ExitCode -eq 0) -and ($s36SubDirs.Count -eq 2) -and
+             ([System.IO.File]::ReadAllText((Join-Path $s36ApiTarget 'bin\api.dll')) -eq 'API_V1') -and
+             ([System.IO.File]::ReadAllText((Join-Path $s36WebTarget 'App_Data\w.f')) -eq 'WEB_V2') -and
+             ($r36WebHist.StdOut -match '1 active')
+    Assert-Condition -Condition $s36Ok -TestName "S36: Tách biệt hoàn toàn lịch sử Web & FastAPIService trong cùng -LogDir (Revert API không ảnh hưởng Web)"
 }
 finally {
     Write-Host ""

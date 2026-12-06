@@ -31,8 +31,7 @@ param(
     [ValidateNotNullOrEmpty()]
     [string]$TargetRoot,
 
-    [Parameter(Mandatory = $true, HelpMessage = "Đường dẫn thư mục update")]
-    [ValidateNotNullOrEmpty()]
+    [Parameter(Mandatory = $false, HelpMessage = "Đường dẫn thư mục update (tùy chọn khi đã chỉ định -LogDir, -ManifestPath hoặc -BackupTimestamp)")]
     [string]$UpdateRoot,
 
     [Parameter(Mandatory = $false, HelpMessage = "Đường dẫn file UpdateManifest_*.json cụ thể")]
@@ -45,7 +44,16 @@ param(
     [switch]$KeepBackup,
 
     [Parameter(Mandatory = $false, HelpMessage = "Chế độ chạy thử không ghi/xóa file thật")]
-    [switch]$DryRun
+    [switch]$DryRun,
+
+    [Parameter(Mandatory = $false, HelpMessage = "Thư mục riêng lưu Log, Manifest và history.log")]
+    [string]$LogDir,
+
+    [Parameter(Mandatory = $false, HelpMessage = "Chế độ hiển thị tối giản trên màn hình (vẫn ghi đủ chi tiết vào file Log)")]
+    [switch]$Quiet,
+
+    [Parameter(Mandatory = $false, HelpMessage = "Chỉ liệt kê danh sách các lần Update còn hiệu lực (giống git log) rồi thoát")]
+    [switch]$ListHistory
 )
 
 Set-StrictMode -Version 2.0
@@ -61,12 +69,17 @@ function Write-RevertLogLine {
         [Parameter(Mandatory = $true)][System.Text.Encoding]$Encoding,
         [Parameter(Mandatory = $true)][ValidateSet('INFO', 'DRY-RUN', 'RESTORED', 'REMOVED_NEW', 'CLEANUP_DIR', 'ERROR')]
         [string]$Tag,
-        [Parameter(Mandatory = $true)][string]$Message
+        [Parameter(Mandatory = $true)][string]$Message,
+        [Parameter(Mandatory = $false)][switch]$Quiet
     )
 
     $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
     $formattedLine = "[$timestamp] [$Tag] $Message"
     [System.IO.File]::AppendAllText($LogPath, $formattedLine + [Environment]::NewLine, $Encoding)
+
+    if ($Quiet -and ($Tag -ne 'ERROR')) {
+        return
+    }
 
     switch ($Tag) {
         'ERROR'       { Write-Host $formattedLine -ForegroundColor Red }
@@ -258,6 +271,24 @@ function Get-TargetMutexKey {
     }
 }
 
+function Get-TargetHistoryFolderName {
+    param(
+        [Parameter(Mandatory = $true)][string]$ResolvedTargetPath
+    )
+
+    $cleanPath = $ResolvedTargetPath.TrimEnd('\', '/')
+    $safeFull = ($cleanPath -replace '[:\\/]+', '_') -replace '[^A-Za-z0-9_-]', '_'
+    $safeFull = $safeFull.Trim('_')
+    if ([string]::IsNullOrEmpty($safeFull)) {
+        $safeFull = 'Target'
+    }
+    if ($safeFull.Length -gt 80) {
+        $safeFull = $safeFull.Substring(0, 12) + '__' + $safeFull.Substring($safeFull.Length - 66)
+    }
+    $shortHash = (Get-TargetMutexKey -ResolvedTargetPath $ResolvedTargetPath).Substring(0, 8).ToLowerInvariant()
+    return "{0}_{1}" -f $safeFull, $shortHash
+}
+
 function Get-FilesSafeRecursive {
     param(
         [Parameter(Mandatory = $true)][string]$RootPath
@@ -283,17 +314,42 @@ function Get-FilesSafeRecursive {
     return $files.ToArray()
 }
 
-function Find-LatestActiveManifest {
+function Find-ActiveManifests {
     param(
-        [Parameter(Mandatory = $true)][string]$SearchDirectory,
+        [Parameter(Mandatory = $true)][string[]]$SearchDirectories,
         [Parameter(Mandatory = $true)][string]$ResolvedTargetRoot
     )
 
-    $candidates = @(Get-ChildItem -LiteralPath $SearchDirectory -Filter 'UpdateManifest_*.json' -Force -ErrorAction SilentlyContinue |
-        Where-Object { (-not $_.PSIsContainer) -and ($_.Name -notlike '*.reverted.json') })
+    $seenPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $candidates = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+
+    foreach ($dir in $SearchDirectories) {
+        if ([string]::IsNullOrEmpty($dir) -or (-not (Test-Path -LiteralPath $dir -PathType Container))) {
+            continue
+        }
+
+        $dirInfo = New-Object System.IO.DirectoryInfo($dir)
+        foreach ($f in $dirInfo.GetFiles('UpdateManifest_*.json')) {
+            if (($f.Name -notlike '*.reverted.json') -and $seenPaths.Add($f.FullName)) {
+                $candidates.Add($f)
+            }
+        }
+        foreach ($sub in $dirInfo.GetDirectories()) {
+            if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq [System.IO.FileAttributes]::ReparsePoint) {
+                continue
+            }
+            if ($sub.Name -match '^\d{4}-\d{2}$') {
+                foreach ($f in $sub.GetFiles('UpdateManifest_*.json')) {
+                    if (($f.Name -notlike '*.reverted.json') -and $seenPaths.Add($f.FullName)) {
+                        $candidates.Add($f)
+                    }
+                }
+            }
+        }
+    }
 
     if ($candidates.Count -eq 0) {
-        return $null
+        return @()
     }
 
     $matched = New-Object System.Collections.Generic.List[object]
@@ -332,11 +388,23 @@ function Find-LatestActiveManifest {
     }
 
     if ($matched.Count -eq 0) {
-        return $null
+        return @()
     }
 
-    $selected = $matched | Sort-Object -Property @{ Expression = { $_.SortKey }; Descending = $true }, @{ Expression = { $_.FileInfo.Name }; Descending = $true } | Select-Object -First 1
-    return $selected
+    return @($matched | Sort-Object -Property @{ Expression = { $_.SortKey }; Descending = $true }, @{ Expression = { $_.FileInfo.Name }; Descending = $true })
+}
+
+function Find-LatestActiveManifest {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$SearchDirectories,
+        [Parameter(Mandatory = $true)][string]$ResolvedTargetRoot
+    )
+
+    $all = @(Find-ActiveManifests -SearchDirectories $SearchDirectories -ResolvedTargetRoot $ResolvedTargetRoot)
+    if ($all.Count -eq 0) {
+        return $null
+    }
+    return $all[0]
 }
 
 function Find-FallbackBackupItems {
@@ -366,7 +434,16 @@ function Find-FallbackBackupItems {
                 }
             }
 
-            $originalTargetPath = Join-Path -Path $file.DirectoryName -ChildPath ($basePart + $extPart)
+            $origName = $basePart + $extPart
+            if ([string]::Equals($extPart, '.bak', [System.StringComparison]::OrdinalIgnoreCase)) {
+                foreach ($renExt in @('.dll', '.cs', '.vb', '.compiled', '.config')) {
+                    if ($basePart.EndsWith($renExt, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $origName = $basePart
+                        break
+                    }
+                }
+            }
+            $originalTargetPath = Join-Path -Path $file.DirectoryName -ChildPath $origName
             $parsedBackups.Add((New-Object PSObject -Property @{
                 BackupFileInfo     = $file
                 OriginalTargetPath = $originalTargetPath
@@ -482,17 +559,11 @@ if (-not (Test-Path -LiteralPath $TargetRoot -PathType Container)) {
     exit 1
 }
 
-if (-not (Test-Path -LiteralPath $UpdateRoot -PathType Container)) {
-    Write-Host "[PRE-FLIGHT ERROR] Thư mục UpdateRoot không tồn tại hoặc không phải thư mục: '$UpdateRoot'" -ForegroundColor Red
-    exit 1
-}
-
 try {
     $ResolvedTarget = (Resolve-Path -LiteralPath $TargetRoot -ErrorAction Stop).ProviderPath.TrimEnd('\', '/')
-    $ResolvedUpdate = (Resolve-Path -LiteralPath $UpdateRoot -ErrorAction Stop).ProviderPath.TrimEnd('\', '/')
 }
 catch {
-    Write-Host "[PRE-FLIGHT ERROR] Không thể chuẩn hóa đường dẫn: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "[PRE-FLIGHT ERROR] Không thể chuẩn hóa đường dẫn TargetRoot: $($_.Exception.Message)" -ForegroundColor Red
     exit 1
 }
 
@@ -502,28 +573,116 @@ if (-not [string]::IsNullOrEmpty($criticalTargetMsg)) {
     exit 1
 }
 
-if ($ResolvedUpdate -match '^[A-Za-z]:$') {
-    Write-Host "[PRE-FLIGHT ERROR] UpdateRoot không được trỏ trực tiếp tới thư mục gốc ổ đĩa '$ResolvedUpdate\'." -ForegroundColor Red
-    exit 1
-}
-
-if ([string]::Equals($ResolvedTarget, $ResolvedUpdate, [System.StringComparison]::OrdinalIgnoreCase)) {
-    Write-Host "[PRE-FLIGHT ERROR] TargetRoot và UpdateRoot không được trỏ đến cùng một thư mục: '$ResolvedTarget'" -ForegroundColor Red
-    exit 1
-}
-
 $TargetWithSep = if ($ResolvedTarget.EndsWith('\')) { $ResolvedTarget } else { "$ResolvedTarget\" }
-$UpdateWithSep = if ($ResolvedUpdate.EndsWith('\')) { $ResolvedUpdate } else { "$ResolvedUpdate\" }
 
-if ($TargetWithSep.StartsWith($UpdateWithSep, [System.StringComparison]::OrdinalIgnoreCase) -or
-    $UpdateWithSep.StartsWith($TargetWithSep, [System.StringComparison]::OrdinalIgnoreCase)) {
-    Write-Host "[PRE-FLIGHT ERROR] TargetRoot và UpdateRoot không được phép nằm lồng nhau." -ForegroundColor Red
+$ResolvedUpdate = $null
+$UpdateParentDir = $null
+if (-not [string]::IsNullOrEmpty($UpdateRoot)) {
+    if (-not (Test-Path -LiteralPath $UpdateRoot -PathType Container)) {
+        Write-Host "[PRE-FLIGHT ERROR] Thư mục UpdateRoot không tồn tại hoặc không phải thư mục: '$UpdateRoot'" -ForegroundColor Red
+        exit 1
+    }
+
+    try {
+        $ResolvedUpdate = (Resolve-Path -LiteralPath $UpdateRoot -ErrorAction Stop).ProviderPath.TrimEnd('\', '/')
+    }
+    catch {
+        Write-Host "[PRE-FLIGHT ERROR] Không thể chuẩn hóa đường dẫn UpdateRoot: $($_.Exception.Message)" -ForegroundColor Red
+        exit 1
+    }
+
+    if ($ResolvedUpdate -match '^[A-Za-z]:$') {
+        Write-Host "[PRE-FLIGHT ERROR] UpdateRoot không được trỏ trực tiếp tới thư mục gốc ổ đĩa '$ResolvedUpdate\'." -ForegroundColor Red
+        exit 1
+    }
+
+    if ([string]::Equals($ResolvedTarget, $ResolvedUpdate, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Write-Host "[PRE-FLIGHT ERROR] TargetRoot và UpdateRoot không được trỏ đến cùng một thư mục: '$ResolvedTarget'" -ForegroundColor Red
+        exit 1
+    }
+
+    $UpdateWithSep = if ($ResolvedUpdate.EndsWith('\')) { $ResolvedUpdate } else { "$ResolvedUpdate\" }
+
+    if ($TargetWithSep.StartsWith($UpdateWithSep, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $UpdateWithSep.StartsWith($TargetWithSep, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Write-Host "[PRE-FLIGHT ERROR] TargetRoot và UpdateRoot không được phép nằm lồng nhau." -ForegroundColor Red
+        exit 1
+    }
+
+    $UpdateParentDir = Split-Path -Path $ResolvedUpdate -Parent
+    if ([string]::IsNullOrEmpty($UpdateParentDir)) {
+        $UpdateParentDir = $ResolvedUpdate
+    }
+}
+
+$ResolvedLogDir = $null
+$TargetHistoryRoot = $null
+if (-not [string]::IsNullOrEmpty($LogDir)) {
+    try {
+        $ResolvedLogDir = [System.IO.Path]::GetFullPath($LogDir).TrimEnd('\', '/')
+    }
+    catch {
+        Write-Host "[PRE-FLIGHT ERROR] Đường dẫn LogDir không hợp lệ: '$LogDir' ($($_.Exception.Message))" -ForegroundColor Red
+        exit 1
+    }
+
+    $criticalLogMsg = Test-IsCriticalSystemPath -ResolvedPath $ResolvedLogDir
+    if (-not [string]::IsNullOrEmpty($criticalLogMsg)) {
+        Write-Host "[PRE-FLIGHT ERROR] LogDir: $criticalLogMsg" -ForegroundColor Red
+        exit 1
+    }
+
+    $LogWithSep = if ($ResolvedLogDir.EndsWith('\')) { $ResolvedLogDir } else { "$ResolvedLogDir\" }
+    if ($LogWithSep.StartsWith($TargetWithSep, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Write-Host "[PRE-FLIGHT ERROR] LogDir không được phép nằm bên trong TargetRoot: '$ResolvedLogDir'" -ForegroundColor Red
+        exit 1
+    }
+
+    $TargetHistoryRoot = Join-Path -Path $ResolvedLogDir -ChildPath (Get-TargetHistoryFolderName -ResolvedTargetPath $ResolvedTarget)
+}
+
+if ([string]::IsNullOrEmpty($ResolvedUpdate) -and [string]::IsNullOrEmpty($ResolvedLogDir) -and
+    [string]::IsNullOrEmpty($ManifestPath) -and [string]::IsNullOrEmpty($BackupTimestamp)) {
+    Write-Host "[PRE-FLIGHT ERROR] Cần chỉ định ít nhất một trong các tham số: -UpdateRoot, -LogDir, -ManifestPath hoặc -BackupTimestamp." -ForegroundColor Red
     exit 1
 }
 
-$UpdateParentDir = Split-Path -Path $ResolvedUpdate -Parent
-if ([string]::IsNullOrEmpty($UpdateParentDir)) {
-    $UpdateParentDir = $ResolvedUpdate
+$ManifestSearchDirs = New-Object System.Collections.Generic.List[string]
+if (-not [string]::IsNullOrEmpty($TargetHistoryRoot)) {
+    $ManifestSearchDirs.Add($TargetHistoryRoot)
+    $ManifestSearchDirs.Add($ResolvedLogDir)
+}
+if (-not [string]::IsNullOrEmpty($UpdateParentDir)) {
+    $ManifestSearchDirs.Add($UpdateParentDir)
+}
+
+if ($ListHistory) {
+    $activeList = @(Find-ActiveManifests -SearchDirectories @($ManifestSearchDirs.ToArray()) -ResolvedTargetRoot $ResolvedTarget)
+    if ($activeList.Count -eq 0) {
+        Write-Host ("[HISTORY] Khong co lich su update nao con hieu luc cho '{0}'." -f $ResolvedTarget)
+        exit 0
+    }
+
+    Write-Host ("[HISTORY] Target: {0} ({1} active)" -f $ResolvedTarget, $activeList.Count)
+    $maxHist = 10
+    $idx = 0
+    foreach ($entry in $activeList) {
+        $idx++
+        if ($idx -gt $maxHist) {
+            Write-Host ("  ... (+{0} older updates)" -f ($activeList.Count - $maxHist))
+            break
+        }
+        $p = $entry.Parsed
+        $dtStr = [string](Get-PropValue -Object $p -Name 'CreatedAtLocal' -DefaultValue $entry.FileInfo.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))
+        $rawIts = Get-PropValue -Object $p -Name 'Items'
+        $its = @()
+        if ($null -ne $rawIts) { $its = @($rawIts) }
+        $updCnt = @($its | Where-Object { (Get-PropValue -Object $_ -Name 'Action') -eq 'UPDATED' }).Count
+        $newCnt = @($its | Where-Object { (Get-PropValue -Object $_ -Name 'Action') -eq 'NEW_FILE' }).Count
+        $tagLatest = if ($idx -eq 1) { '  <-- Moi nhat' } else { '' }
+        Write-Host ("  [{0}] {1} | {2} file ({3} sua, {4} moi){5}" -f $idx, $dtStr, $its.Count, $updCnt, $newCnt, $tagLatest)
+    }
+    exit 0
 }
 
 # ==============================================================================
@@ -565,7 +724,7 @@ if (-not [string]::IsNullOrEmpty($ManifestPath)) {
     $RollbackSourceDesc = "Manifest (chỉ định): $ActiveManifestPath"
 }
 elseif ([string]::IsNullOrEmpty($BackupTimestamp)) {
-    $discovered = Find-LatestActiveManifest -SearchDirectory $UpdateParentDir -ResolvedTargetRoot $ResolvedTarget
+    $discovered = Find-LatestActiveManifest -SearchDirectories @($ManifestSearchDirs.ToArray()) -ResolvedTargetRoot $ResolvedTarget
     if ($null -ne $discovered) {
         $ActiveManifestPath = $discovered.FileInfo.FullName
         $ManifestObj = $discovered.Parsed
@@ -631,20 +790,26 @@ try {
             exit 4
         }
 
-        Write-Host ""
-        Write-Host "================================================================================" -ForegroundColor Yellow
-        Write-Host "  CẢNH BÁO: CHUẨN BỊ CHẠY HOÀN TÁC / REVERT PRODUCTION (CHẾ ĐỘ LIVE)" -ForegroundColor Yellow
-        Write-Host "================================================================================" -ForegroundColor Yellow
-        Write-Host "  TargetRoot           : $ResolvedTarget" -ForegroundColor White
-        Write-Host "  Nguồn hoàn tác       : $RollbackSourceDesc" -ForegroundColor White
-        Write-Host "  Khôi phục từ backup  : $ToRestoreCount file" -ForegroundColor White
-        Write-Host "  Gỡ bỏ file thêm mới  : $ToRemoveNewCount file" -ForegroundColor White
-        if ($AlreadyRevertedCount -gt 0) {
-            Write-Host "  Đã revert trước đó   : $AlreadyRevertedCount mục (sẽ bỏ qua khi chạy tiếp)" -ForegroundColor Cyan
+        if ($Quiet) {
+            Write-Host ("[LIVE-REVERT] Target: {0} | Restore: {1}, RemoveNew: {2}" -f $ResolvedTarget, $ToRestoreCount, $ToRemoveNewCount)
+            $confirmation = Read-Host "Nhap chinh xac 'YES' de xac nhan hoan tac (Enter de huy)"
         }
-        Write-Host "  Giữ lại file backup  : $(if ($KeepBackup) { 'Có (-KeepBackup)' } else { 'Không (xóa sau khi restore)' })" -ForegroundColor White
-        Write-Host "================================================================================" -ForegroundColor Yellow
-        $confirmation = Read-Host "Nhập chính xác 'YES' để xác nhận bắt đầu hoàn tác"
+        else {
+            Write-Host ""
+            Write-Host "================================================================================" -ForegroundColor Yellow
+            Write-Host "  CẢNH BÁO: CHUẨN BỊ CHẠY HOÀN TÁC / REVERT PRODUCTION (CHẾ ĐỘ LIVE)" -ForegroundColor Yellow
+            Write-Host "================================================================================" -ForegroundColor Yellow
+            Write-Host "  TargetRoot           : $ResolvedTarget" -ForegroundColor White
+            Write-Host "  Nguồn hoàn tác       : $RollbackSourceDesc" -ForegroundColor White
+            Write-Host "  Khôi phục từ backup  : $ToRestoreCount file" -ForegroundColor White
+            Write-Host "  Gỡ bỏ file thêm mới  : $ToRemoveNewCount file" -ForegroundColor White
+            if ($AlreadyRevertedCount -gt 0) {
+                Write-Host "  Đã revert trước đó   : $AlreadyRevertedCount mục (sẽ bỏ qua khi chạy tiếp)" -ForegroundColor Cyan
+            }
+            Write-Host "  Giữ lại file backup  : $(if ($KeepBackup) { 'Có (-KeepBackup)' } else { 'Không (xóa sau khi restore)' })" -ForegroundColor White
+            Write-Host "================================================================================" -ForegroundColor Yellow
+            $confirmation = Read-Host "Nhập chính xác 'YES' để xác nhận bắt đầu hoàn tác"
+        }
         if ($null -ne $confirmation) {
             $confirmation = $confirmation.TrimStart([char]0xFEFF)
             if ($confirmation.StartsWith("$([char]0x2229)$([char]0x2557)$([char]0x2510)")) {
@@ -664,10 +829,30 @@ try {
 
     $StartTime = Get-Date
     $LogTimestampBase = $StartTime.ToString('yyyyMMdd_HHmmss')
+    $MonthFolderName = $StartTime.ToString('yyyy-MM')
+
+    $HistoryIndexPath = $null
+    if (-not [string]::IsNullOrEmpty($TargetHistoryRoot)) {
+        $EffectiveLogDir = Join-Path -Path $TargetHistoryRoot -ChildPath $MonthFolderName
+        if (-not (Test-Path -LiteralPath $EffectiveLogDir -PathType Container)) {
+            [void][System.IO.Directory]::CreateDirectory($EffectiveLogDir)
+        }
+        $HistoryIndexPath = Join-Path -Path $TargetHistoryRoot -ChildPath 'history.log'
+    }
+    elseif (-not [string]::IsNullOrEmpty($UpdateParentDir)) {
+        $EffectiveLogDir = $UpdateParentDir
+    }
+    elseif (-not [string]::IsNullOrEmpty($ActiveManifestPath)) {
+        $EffectiveLogDir = Split-Path -Path $ActiveManifestPath -Parent
+    }
+    else {
+        $EffectiveLogDir = Split-Path -Path $ResolvedTarget -Parent
+    }
+
     $LogSuffix = $LogTimestampBase
     $SuffixSeq = 0
     while ($true) {
-        $CandidateLog = Join-Path -Path $UpdateParentDir -ChildPath ("RevertLog_{0}.txt" -f $LogSuffix)
+        $CandidateLog = Join-Path -Path $EffectiveLogDir -ChildPath ("RevertLog_{0}.txt" -f $LogSuffix)
         if (-not (Test-Path -LiteralPath $CandidateLog)) {
             $LogFilePath = $CandidateLog
             break
@@ -695,7 +880,9 @@ try {
     ) -join [Environment]::NewLine
 
     [System.IO.File]::WriteAllText($LogFilePath, $HeaderText + [Environment]::NewLine, $Utf8BomEncoding)
-    Write-Host $HeaderText -ForegroundColor Cyan
+    if (-not $Quiet) {
+        Write-Host $HeaderText -ForegroundColor Cyan
+    }
 
     $RestoredCount = 0
     $RemovedNewCount = 0
@@ -703,6 +890,7 @@ try {
     $SkippedRevertedCount = 0
     $SucceededThisRunCount = 0
     $ErrorCount = 0
+    $DryRunPreviewLines = New-Object System.Collections.Generic.List[string]
 
     # ==========================================================================
     # KHỐI 5: THỰC THI HOÀN TÁC TỪNG MỤC (ERROR ISOLATION & RESUMABLE)
@@ -715,7 +903,7 @@ try {
 
         if ($alreadyDone) {
             $SkippedRevertedCount++
-            Write-RevertLogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'INFO' -Message "Bỏ qua mục đã hoàn tác ở lần chạy trước: '$targetFile'"
+            Write-RevertLogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'INFO' -Message "Bỏ qua mục đã hoàn tác ở lần chạy trước: '$targetFile'" -Quiet:$Quiet
             continue
         }
 
@@ -743,7 +931,9 @@ try {
                     }
 
                     $delNote = if ($KeepBackup) { 'giữ lại bản backup' } else { 'xóa bản backup sau khi khôi phục' }
-                    Write-RevertLogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'DRY-RUN' -Message "Dự kiến khôi phục '$targetFile' <- '$backupFile' ($($backupItem.Length) bytes, $delNote)."
+                    Write-RevertLogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'DRY-RUN' -Message "Dự kiến khôi phục '$targetFile' <- '$backupFile' ($($backupItem.Length) bytes, $delNote)." -Quiet:$Quiet
+                    $relDisp = [string](Get-PropValue -Object $item -Name 'RelativePath' -DefaultValue $targetFile)
+                    $DryRunPreviewLines.Add(("  [RESTORE] {0}" -f $relDisp))
                     $RestoredCount++
                 }
                 else {
@@ -766,7 +956,7 @@ try {
                         Remove-FileSafe -Path $backupFile
                     }
 
-                    Write-RevertLogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'RESTORED' -Message "'$targetFile' <- '$backupFile' ($($backupItem.Length) bytes, verified)"
+                    Write-RevertLogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'RESTORED' -Message "'$targetFile' <- '$backupFile' ($($backupItem.Length) bytes, verified)" -Quiet:$Quiet
                     $RestoredCount++
                     $SucceededThisRunCount++
                     Set-PropValue -Object $item -Name 'Reverted' -Value $true
@@ -784,17 +974,19 @@ try {
                         Test-PathAccessReadable -Path $targetFile -IsDirectory $false
                     }
                     $dirNote = if ($createdDirs.Count -gt 0) { " và dọn các thư mục rỗng mới tạo ($($createdDirs.Count) thư mục)" } else { '' }
-                    Write-RevertLogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'DRY-RUN' -Message "Dự kiến xóa file mới thêm '$targetFile'$dirNote."
+                    Write-RevertLogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'DRY-RUN' -Message "Dự kiến xóa file mới thêm '$targetFile'$dirNote." -Quiet:$Quiet
+                    $relDisp = [string](Get-PropValue -Object $item -Name 'RelativePath' -DefaultValue $targetFile)
+                    $DryRunPreviewLines.Add(("  [DEL] {0}" -f $relDisp))
                     $RemovedNewCount++
                 }
                 else {
                     if (Test-Path -LiteralPath $targetFile -PathType Leaf) {
                         Remove-FileSafe -Path $targetFile
-                        Write-RevertLogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'REMOVED_NEW' -Message "Đã xóa file mới thêm '$targetFile'"
+                        Write-RevertLogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'REMOVED_NEW' -Message "Đã xóa file mới thêm '$targetFile'" -Quiet:$Quiet
                         $RemovedNewCount++
                     }
                     else {
-                        Write-RevertLogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'INFO' -Message "File mới '$targetFile' không còn tồn tại trên đĩa, bỏ qua bước xóa file."
+                        Write-RevertLogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'INFO' -Message "File mới '$targetFile' không còn tồn tại trên đĩa, bỏ qua bước xóa file." -Quiet:$Quiet
                     }
 
                     $sortedDirs = @($createdDirs | Sort-Object -Property { $_.Length } -Descending)
@@ -803,7 +995,7 @@ try {
                             $dirInfo = New-Object System.IO.DirectoryInfo($dir)
                             if (($dirInfo.GetFiles().Length -eq 0) -and ($dirInfo.GetDirectories().Length -eq 0)) {
                                 [System.IO.Directory]::Delete($dir, $false)
-                                Write-RevertLogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'CLEANUP_DIR' -Message "Đã xóa thư mục rỗng mới tạo '$dir'"
+                                Write-RevertLogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'CLEANUP_DIR' -Message "Đã xóa thư mục rỗng mới tạo '$dir'" -Quiet:$Quiet
                                 $CleanedDirCount++
                             }
                         }
@@ -846,7 +1038,7 @@ try {
                     [System.IO.File]::Move($ActiveManifestPath, $revertedCandidate)
                     $ManifestMarkedReverted = $true
                     $MarkedManifestPath = $revertedCandidate
-                    Write-RevertLogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'INFO' -Message "Đã đánh dấu Manifest hoàn tác thành công: '$MarkedManifestPath'"
+                    Write-RevertLogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'INFO' -Message "Đã đánh dấu Manifest hoàn tác thành công: '$MarkedManifestPath'" -Quiet:$Quiet
                 }
             }
             catch {
@@ -860,7 +1052,7 @@ try {
                 $updatedJson = ConvertTo-JsonCompat -InputObject $ManifestObj
                 [System.IO.File]::WriteAllText($ActiveManifestPath, $updatedJson + [Environment]::NewLine, $Utf8BomEncoding)
                 $ManifestProgressSaved = $true
-                Write-RevertLogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'INFO' -Message "Đã lưu tiến độ các mục hoàn tác thành công vào Manifest '$ActiveManifestPath' để chạy tiếp (Resume)."
+                Write-RevertLogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'INFO' -Message "Đã lưu tiến độ các mục hoàn tác thành công vào Manifest '$ActiveManifestPath' để chạy tiếp (Resume)." -Quiet:$Quiet
             }
             catch {
                 Write-RevertLogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'ERROR' -Message "Không thể lưu tiến độ vào Manifest '$ActiveManifestPath': $($_.Exception.Message)"
@@ -881,6 +1073,15 @@ try {
         'Fallback Timestamp Scan'
     }
 
+    if ((-not $DryRun) -and (-not [string]::IsNullOrEmpty($HistoryIndexPath))) {
+        try {
+            $relLogFile = "{0}\{1}" -f $MonthFolderName, [System.IO.Path]::GetFileName($LogFilePath)
+            $historyLine = "{0} | REVERT | {1} files ({2} rest, {3} del, {4} err) | {5}" -f $StartTime.ToString('yyyy-MM-dd HH:mm:ss'), $OrderedPlanItems.Count, $RestoredCount, $RemovedNewCount, $ErrorCount, $relLogFile
+            [System.IO.File]::AppendAllText($HistoryIndexPath, $historyLine + [Environment]::NewLine, $Utf8BomEncoding)
+        }
+        catch {}
+    }
+
     $EndTime = Get-Date
     $FooterText = @(
         ""
@@ -899,7 +1100,28 @@ try {
     ) -join [Environment]::NewLine
 
     [System.IO.File]::AppendAllText($LogFilePath, $FooterText + [Environment]::NewLine, $Utf8BomEncoding)
-    Write-Host $FooterText -ForegroundColor Cyan
+    if ($Quiet) {
+        if ($DryRun) {
+            Write-Host ("[DRY-RUN REVERT] Target: {0}" -f $ResolvedTarget)
+            Write-Host ("Items: {0} (Restore: {1}, RemoveNew: {2}, Errors: {3})" -f $OrderedPlanItems.Count, $RestoredCount, $RemovedNewCount, $ErrorCount)
+            $maxPreview = 20
+            $shown = 0
+            foreach ($pvLine in $DryRunPreviewLines) {
+                if ($shown -ge $maxPreview) { break }
+                Write-Host $pvLine
+                $shown++
+            }
+            if ($DryRunPreviewLines.Count -gt $maxPreview) {
+                Write-Host ("  ... (+{0} more items)" -f ($DryRunPreviewLines.Count - $maxPreview))
+            }
+        }
+        else {
+            Write-Host ("[DONE REVERT] Restored: {0} | RemovedNew: {1} | Errors: {2}" -f $RestoredCount, $RemovedNewCount, $ErrorCount)
+        }
+    }
+    else {
+        Write-Host $FooterText -ForegroundColor Cyan
+    }
 }
 finally {
     if ($MutexAcquired -and ($null -ne $AppMutex)) {

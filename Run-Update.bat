@@ -3,22 +3,30 @@ chcp 65001 >nul 2>&1
 setlocal EnableExtensions
 
 :: ==============================================================================
-:: CAU HINH CHAY CAP NHAT PRODUCTION (CHINH SUA 2 BIEN BEN DUOI CHO TUNG SERVER)
+:: CAU HINH NHANH (KHONG CAN SUA MOI LAN UPDATE - HO TRO KEO THA & TU NHO TARGET)
+::   - Keo tha thu muc nguon (VD: Web, FastAPIService) len Run-Update.bat de chay ngay.
+::   - Hoac bam dup: tu tim Web / FastAPIService / data canh file .bat, tu nho TargetRoot.
 :: ==============================================================================
-set "TARGET_ROOT=D:\FAST\PRO\FastBusinessOnline\App_Data"
-set "UPDATE_ROOT=D:\FAST\PRO\FastBusinessOnline\App_Data2"
+set "TARGET_ROOT="
+set "UPDATE_ROOT="
 
-:: CHE DO CHAY THU (DRY-RUN) - MAC DINH BAT DE AN TOAN:
-::   - De chay thu (khong sua/xoa/ghi file that): giu nguyen dong  set "DRY_RUN_FLAG=-DryRun"
-::   - De chay THAT (LIVE) sau khi da kiem tra log Dry-Run: doi thanh  set "DRY_RUN_FLAG="
-set "DRY_RUN_FLAG=-DryRun"
+:: THU MUC LUU LOG, MANIFEST VA HISTORY.LOG (AN TRONG APPDATA):
+::   - De trong (set "LOG_DIR=") neu muon luu log canh UpdateRoot nhu kieu cu.
+set "LOG_DIR=%LOCALAPPDATA%\WinAppCache\history"
+
+:: CHE DO HIEN THI GON (TRANG DEN, XEM TRUOC DRYRUN NGAY TREN MAN HINH):
+::   - Giu "-Quiet" de hien thi gon; doi thanh "" de xem day du tung dong log.
+set "QUIET_FLAG=-Quiet"
+
+:: CHE DO CHAY:
+::   - "AUTO"    : Tu chay DryRun hien preview truoc -> OK thi hoi YES chay THAT luon.
+::   - "-DryRun" : Chi chay thu (DryRun), khong hoi chay that.
+::   - ""        : Chay THAT (LIVE) luon (van hoi YES).
+set "DRY_RUN_FLAG=AUTO"
 
 :: ==============================================================================
-:: CHUAN HOA DUONG DAN & XAC DINH POWERSHELL.EXE
+:: XAC DINH POWERSHELL.EXE & FILE SCRIPT
 :: ==============================================================================
-call :StripTrailingSlash TARGET_ROOT
-call :StripTrailingSlash UPDATE_ROOT
-
 set "SCRIPT_DIR=%~dp0"
 set "PS_SCRIPT=%SCRIPT_DIR%Deploy-Update.ps1"
 set "PS_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -30,28 +38,125 @@ if not exist "%PS_SCRIPT%" (
     exit /b 1
 )
 
-echo ==============================================================================
-echo   PRODUCTION FILE UPDATER LAUNCHER
-echo ==============================================================================
-echo   TargetRoot : "%TARGET_ROOT%"
-echo   UpdateRoot : "%UPDATE_ROOT%"
-if defined DRY_RUN_FLAG (
-    echo   Che do     : DRY-RUN [Chay thu an toan - khong ghi file that]
-) else (
-    echo   Che do     : LIVE [Chay that - se yeu cau nhap YES de xac nhan]
+:: ==============================================================================
+:: BUOC 1: XAC DINH UPDATE_ROOT (KEO-THA > CAU HINH SAN > TU DONG TIM > NHAP)
+:: ==============================================================================
+if not "%~1"=="" set "UPDATE_ROOT=%~1"
+
+if not defined UPDATE_ROOT (
+    for %%D in (Web FastAPIService App_Data data) do (
+        if not defined UPDATE_ROOT if exist "%SCRIPT_DIR%%%D\" set "UPDATE_ROOT=%SCRIPT_DIR%%%D"
+    )
 )
-echo ==============================================================================
-echo.
 
-"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS_SCRIPT%" -TargetRoot "%TARGET_ROOT%" -UpdateRoot "%UPDATE_ROOT%" %DRY_RUN_FLAG%
+if not defined UPDATE_ROOT (
+    set /p "UPDATE_ROOT=Nhap hoac keo-tha thu muc nguon (VD: Web, FastAPIService): "
+)
+
+if defined UPDATE_ROOT set "UPDATE_ROOT=%UPDATE_ROOT:"=%"
+call :StripTrailingSlash UPDATE_ROOT
+
+if not defined UPDATE_ROOT (
+    echo [CANCELLED] Chua chi dinh thu muc UpdateRoot.
+    pause
+    exit /b 1
+)
+
+:: ==============================================================================
+:: BUOC 2: XAC DINH TARGET_ROOT (TU NHO THEO TEN THU MUC NGUON)
+:: ==============================================================================
+call :GetLeafName UPDATE_ROOT UPDATE_LEAF
+set "TARGETS_STORE=%LOG_DIR%\_targets"
+set "TARGET_MEM_FILE=%TARGETS_STORE%\last_%UPDATE_LEAF%.txt"
+set "SAVED_TARGET="
+
+if defined TARGET_ROOT goto :TargetResolved
+
+if defined LOG_DIR (
+    if exist "%TARGET_MEM_FILE%" (
+        for /f "usebackq delims=" %%T in ("%TARGET_MEM_FILE%") do (
+            if not defined SAVED_TARGET set "SAVED_TARGET=%%T"
+        )
+    )
+)
+echo Nguon  : %UPDATE_ROOT%
+if defined SAVED_TARGET (
+    echo Target : [Enter = %SAVED_TARGET%]
+    set /p "TARGET_INPUT=Nhap TargetRoot moi (hoac Enter dung lai): "
+) else (
+    set /p "TARGET_INPUT=Nhap duong dan TargetRoot (VD: D:\FAST\PRO\FastBusinessOnline): "
+)
+
+if defined TARGET_INPUT (
+    set "TARGET_ROOT=%TARGET_INPUT:"=%"
+) else (
+    set "TARGET_ROOT=%SAVED_TARGET%"
+)
+
+:TargetResolved
+
+if defined TARGET_ROOT set "TARGET_ROOT=%TARGET_ROOT:"=%"
+call :StripTrailingSlash TARGET_ROOT
+if defined LOG_DIR call :StripTrailingSlash LOG_DIR
+
+if not defined TARGET_ROOT (
+    echo [CANCELLED] Chua chi dinh thu muc TargetRoot.
+    pause
+    exit /b 1
+)
+
+set "ARG_LOGDIR="
+if defined LOG_DIR set ARG_LOGDIR=-LogDir "%LOG_DIR%"
+
+:: ==============================================================================
+:: BUOC 3: CHAY DRY-RUN PREVIEW -> CHAY LIVE (HOAC THEO DRY_RUN_FLAG)
+:: ==============================================================================
+if /i not "%DRY_RUN_FLAG%"=="AUTO" goto :RunSingleMode
+
+"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS_SCRIPT%" -TargetRoot "%TARGET_ROOT%" -UpdateRoot "%UPDATE_ROOT%" %ARG_LOGDIR% %QUIET_FLAG% -DryRun
 set "EXIT_CODE=%ERRORLEVEL%"
-
+if not "%EXIT_CODE%"=="0" (
+    echo [STOP] DryRun co loi [ExitCode=%EXIT_CODE%]. Khong chay LIVE.
+    pause
+    exit /b %EXIT_CODE%
+)
+call :SaveTargetMemory
 echo.
-echo ==============================================================================
-echo   Ket thuc voi ma thoat (Exit Code): %EXIT_CODE%
-echo ==============================================================================
+"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS_SCRIPT%" -TargetRoot "%TARGET_ROOT%" -UpdateRoot "%UPDATE_ROOT%" %ARG_LOGDIR% %QUIET_FLAG%
+set "EXIT_CODE=%ERRORLEVEL%"
+goto :Done
+
+:RunSingleMode
+"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS_SCRIPT%" -TargetRoot "%TARGET_ROOT%" -UpdateRoot "%UPDATE_ROOT%" %ARG_LOGDIR% %QUIET_FLAG% %DRY_RUN_FLAG%
+set "EXIT_CODE=%ERRORLEVEL%"
+if "%EXIT_CODE%"=="0" call :SaveTargetMemory
+
+:Done
+echo.
+echo [EXIT CODE: %EXIT_CODE%]
 pause
 exit /b %EXIT_CODE%
+
+:SaveTargetMemory
+if not defined LOG_DIR exit /b 0
+if not exist "%TARGETS_STORE%" mkdir "%TARGETS_STORE%" >nul 2>&1
+(
+    echo %TARGET_ROOT%
+    echo %UPDATE_ROOT%
+)>"%TARGET_MEM_FILE%"
+exit /b 0
+
+:GetLeafName
+setlocal EnableDelayedExpansion
+set "p=!%~1!"
+for %%I in ("!p!") do set "leaf=%%~nxI"
+if "!leaf!"=="" set "leaf=Default"
+set "leaf=!leaf: =_!"
+for /f "delims=" %%L in ("!leaf!") do (
+    endlocal
+    set "%~2=%%~L"
+)
+exit /b 0
 
 :StripTrailingSlash
 setlocal EnableDelayedExpansion

@@ -32,7 +32,13 @@ param(
     [string]$UpdateRoot,
 
     [Parameter(Mandatory = $false, HelpMessage = "Chế độ chạy thử không ghi file thật")]
-    [switch]$DryRun
+    [switch]$DryRun,
+
+    [Parameter(Mandatory = $false, HelpMessage = "Thư mục riêng lưu Log, Manifest và history.log (mặc định: thư mục cha của UpdateRoot)")]
+    [string]$LogDir,
+
+    [Parameter(Mandatory = $false, HelpMessage = "Chế độ hiển thị tối giản trên màn hình (vẫn ghi đủ chi tiết vào file Log)")]
+    [switch]$Quiet
 )
 
 Set-StrictMode -Version 2.0
@@ -48,12 +54,17 @@ function Write-LogLine {
         [Parameter(Mandatory = $true)][System.Text.Encoding]$Encoding,
         [Parameter(Mandatory = $true)][ValidateSet('INFO', 'DRY-RUN', 'BACKUP', 'UPDATED', 'NEW_FILE', 'ERROR')]
         [string]$Tag,
-        [Parameter(Mandatory = $true)][string]$Message
+        [Parameter(Mandatory = $true)][string]$Message,
+        [Parameter(Mandatory = $false)][switch]$Quiet
     )
 
     $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
     $formattedLine = "[$timestamp] [$Tag] $Message"
     [System.IO.File]::AppendAllText($LogPath, $formattedLine + [Environment]::NewLine, $Encoding)
+
+    if ($Quiet -and ($Tag -ne 'ERROR')) {
+        return
+    }
 
     switch ($Tag) {
         'ERROR'    { Write-Host $formattedLine -ForegroundColor Red }
@@ -96,7 +107,43 @@ function Get-SafeBackupPath {
     $fileName = [System.IO.Path]::GetFileName($TargetFilePath)
     $parts = Split-FileNameParts -FileName $fileName
 
-    # 1. Mẫu chuẩn: <Tên file gốc>_bk_<yyyyMMddHHmm><Đuôi mở rộng>
+    # Các đuôi file nhạy cảm trên IIS / ASP.NET: BẮT BUỘC đổi đuôi khi backup
+    # (VD: FastLib.dll -> FastLib.dll_bk_202612041105) để runtime không tự nạp/biên dịch nhầm bản backup.
+    $renameExtList = @('.dll', '.cs', '.vb', '.compiled', '.config')
+    $shouldRenameExt = $false
+    foreach ($extItem in $renameExtList) {
+        if ([string]::Equals($parts.Extension, $extItem, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $shouldRenameExt = $true
+            break
+        }
+    }
+
+    if ($shouldRenameExt) {
+        # 1. Mẫu đổi đuôi an toàn (.bak ở cuối để tránh Win32 wildcard *.dll khớp nhầm .dll_bk_*)
+        $candidate = Join-Path -Path $directory -ChildPath ("{0}_bk_{1}.bak" -f $fileName, $SessionTimestamp)
+        if (-not (Test-Path -LiteralPath $candidate)) {
+            return $candidate
+        }
+
+        # 2. Chống trùng lần 1 (cùng phút): yyyyMMddHHmmss
+        $secTimestamp = Get-Date -Format 'yyyyMMddHHmmss'
+        $candidateWithSec = Join-Path -Path $directory -ChildPath ("{0}_bk_{1}.bak" -f $fileName, $secTimestamp)
+        if (-not (Test-Path -LiteralPath $candidateWithSec)) {
+            return $candidateWithSec
+        }
+
+        # 3. Chống trùng lần 2 (cùng giây): hậu tố _1, _2, ...
+        $counter = 1
+        while ($true) {
+            $candidateWithSeq = Join-Path -Path $directory -ChildPath ("{0}_bk_{1}_{2}.bak" -f $fileName, $SessionTimestamp, $counter)
+            if (-not (Test-Path -LiteralPath $candidateWithSeq)) {
+                return $candidateWithSeq
+            }
+            $counter++
+        }
+    }
+
+    # 1. Mẫu chuẩn cho file thường: <Tên file gốc>_bk_<yyyyMMddHHmm><Đuôi mở rộng>
     $candidate = Join-Path -Path $directory -ChildPath ("{0}_bk_{1}{2}" -f $parts.BaseName, $SessionTimestamp, $parts.Extension)
     if (-not (Test-Path -LiteralPath $candidate)) {
         return $candidate
@@ -372,6 +419,24 @@ function Get-TargetMutexKey {
     }
 }
 
+function Get-TargetHistoryFolderName {
+    param(
+        [Parameter(Mandatory = $true)][string]$ResolvedTargetPath
+    )
+
+    $cleanPath = $ResolvedTargetPath.TrimEnd('\', '/')
+    $safeFull = ($cleanPath -replace '[:\\/]+', '_') -replace '[^A-Za-z0-9_-]', '_'
+    $safeFull = $safeFull.Trim('_')
+    if ([string]::IsNullOrEmpty($safeFull)) {
+        $safeFull = 'Target'
+    }
+    if ($safeFull.Length -gt 80) {
+        $safeFull = $safeFull.Substring(0, 12) + '__' + $safeFull.Substring($safeFull.Length - 66)
+    }
+    $shortHash = (Get-TargetMutexKey -ResolvedTargetPath $ResolvedTargetPath).Substring(0, 8).ToLowerInvariant()
+    return "{0}_{1}" -f $safeFull, $shortHash
+}
+
 # ==============================================================================
 # KHỐI 1: KIỂM TRA AN TOÀN ĐẦU VÀO (PRE-FLIGHT CHECKS)
 # ==============================================================================
@@ -421,6 +486,30 @@ if ($TargetWithSep.StartsWith($UpdateWithSep, [System.StringComparison]::Ordinal
     Write-Host "  - TargetRoot: $ResolvedTarget" -ForegroundColor Red
     Write-Host "  - UpdateRoot: $ResolvedUpdate" -ForegroundColor Red
     exit 1
+}
+
+$ResolvedLogDir = $null
+if (-not [string]::IsNullOrEmpty($LogDir)) {
+    try {
+        $ResolvedLogDir = [System.IO.Path]::GetFullPath($LogDir).TrimEnd('\', '/')
+    }
+    catch {
+        Write-Host "[PRE-FLIGHT ERROR] Đường dẫn LogDir không hợp lệ: '$LogDir' ($($_.Exception.Message))" -ForegroundColor Red
+        exit 1
+    }
+
+    $criticalLogMsg = Test-IsCriticalSystemPath -ResolvedPath $ResolvedLogDir
+    if (-not [string]::IsNullOrEmpty($criticalLogMsg)) {
+        Write-Host "[PRE-FLIGHT ERROR] LogDir: $criticalLogMsg" -ForegroundColor Red
+        exit 1
+    }
+
+    $LogWithSep = if ($ResolvedLogDir.EndsWith('\')) { $ResolvedLogDir } else { "$ResolvedLogDir\" }
+    if ($LogWithSep.StartsWith($TargetWithSep, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $LogWithSep.StartsWith($UpdateWithSep, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Write-Host "[PRE-FLIGHT ERROR] LogDir không được phép nằm bên trong TargetRoot hoặc UpdateRoot: '$ResolvedLogDir'" -ForegroundColor Red
+        exit 1
+    }
 }
 
 # ==============================================================================
@@ -502,15 +591,21 @@ try {
             exit 4
         }
 
-        Write-Host ""
-        Write-Host "================================================================================" -ForegroundColor Yellow
-        Write-Host "  CẢNH BÁO: CHUẨN BỊ CHẠY CẬP NHẬT PRODUCTION (CHẾ ĐỘ LIVE)" -ForegroundColor Yellow
-        Write-Host "================================================================================" -ForegroundColor Yellow
-        Write-Host "  TargetRoot : $ResolvedTarget" -ForegroundColor White
-        Write-Host "  UpdateRoot : $ResolvedUpdate" -ForegroundColor White
-        Write-Host "  Số file xử lý : $TotalFiles file (Đã loại $SkippedJunkCount file rác hệ thống)" -ForegroundColor White
-        Write-Host "================================================================================" -ForegroundColor Yellow
-        $confirmation = Read-Host "Nhập chính xác 'YES' để xác nhận bắt đầu cập nhật"
+        if ($Quiet) {
+            Write-Host "[LIVE] Target: $ResolvedTarget | Files: $TotalFiles"
+            $confirmation = Read-Host "Nhap chinh xac 'YES' de xac nhan cap nhat (Enter de huy)"
+        }
+        else {
+            Write-Host ""
+            Write-Host "================================================================================" -ForegroundColor Yellow
+            Write-Host "  CẢNH BÁO: CHUẨN BỊ CHẠY CẬP NHẬT PRODUCTION (CHẾ ĐỘ LIVE)" -ForegroundColor Yellow
+            Write-Host "================================================================================" -ForegroundColor Yellow
+            Write-Host "  TargetRoot : $ResolvedTarget" -ForegroundColor White
+            Write-Host "  UpdateRoot : $ResolvedUpdate" -ForegroundColor White
+            Write-Host "  Số file xử lý : $TotalFiles file (Đã loại $SkippedJunkCount file rác hệ thống)" -ForegroundColor White
+            Write-Host "================================================================================" -ForegroundColor Yellow
+            $confirmation = Read-Host "Nhập chính xác 'YES' để xác nhận bắt đầu cập nhật"
+        }
         if ($null -ne $confirmation) {
             $confirmation = $confirmation.TrimStart([char]0xFEFF)
             if ($confirmation.StartsWith("$([char]0x2229)$([char]0x2557)$([char]0x2510)")) {
@@ -531,18 +626,32 @@ try {
     $StartTime = Get-Date
     $SessionTimestamp = $StartTime.ToString('yyyyMMddHHmm')
     $LogTimestampBase = $StartTime.ToString('yyyyMMdd_HHmmss')
+    $MonthFolderName = $StartTime.ToString('yyyy-MM')
 
     $UpdateParentDir = Split-Path -Path $ResolvedUpdate -Parent
     if ([string]::IsNullOrEmpty($UpdateParentDir)) {
         $UpdateParentDir = $ResolvedUpdate
     }
 
+    $HistoryIndexPath = $null
+    if (-not [string]::IsNullOrEmpty($ResolvedLogDir)) {
+        $TargetHistoryRoot = Join-Path -Path $ResolvedLogDir -ChildPath (Get-TargetHistoryFolderName -ResolvedTargetPath $ResolvedTarget)
+        $EffectiveLogDir = Join-Path -Path $TargetHistoryRoot -ChildPath $MonthFolderName
+        if (-not (Test-Path -LiteralPath $EffectiveLogDir -PathType Container)) {
+            [void][System.IO.Directory]::CreateDirectory($EffectiveLogDir)
+        }
+        $HistoryIndexPath = Join-Path -Path $TargetHistoryRoot -ChildPath 'history.log'
+    }
+    else {
+        $EffectiveLogDir = $UpdateParentDir
+    }
+
     $LogSuffix = $LogTimestampBase
     $SuffixSeq = 0
     while ($true) {
-        $CandidateLog = Join-Path -Path $UpdateParentDir -ChildPath ("UpdateLog_{0}.txt" -f $LogSuffix)
-        $CandidateManifest = Join-Path -Path $UpdateParentDir -ChildPath ("UpdateManifest_{0}.json" -f $LogSuffix)
-        $CandidateReverted = Join-Path -Path $UpdateParentDir -ChildPath ("UpdateManifest_{0}.reverted.json" -f $LogSuffix)
+        $CandidateLog = Join-Path -Path $EffectiveLogDir -ChildPath ("UpdateLog_{0}.txt" -f $LogSuffix)
+        $CandidateManifest = Join-Path -Path $EffectiveLogDir -ChildPath ("UpdateManifest_{0}.json" -f $LogSuffix)
+        $CandidateReverted = Join-Path -Path $EffectiveLogDir -ChildPath ("UpdateManifest_{0}.reverted.json" -f $LogSuffix)
         if ((-not (Test-Path -LiteralPath $CandidateLog)) -and
             (-not (Test-Path -LiteralPath $CandidateManifest)) -and
             (-not (Test-Path -LiteralPath $CandidateReverted))) {
@@ -573,13 +682,16 @@ try {
     ) -join [Environment]::NewLine
 
     [System.IO.File]::WriteAllText($LogFilePath, $HeaderText + [Environment]::NewLine, $Utf8BomEncoding)
-    Write-Host $HeaderText -ForegroundColor Cyan
+    if (-not $Quiet) {
+        Write-Host $HeaderText -ForegroundColor Cyan
+    }
 
     $UpdatedCount = 0
     $NewFileCount = 0
     $ErrorCount = 0
     $SequenceNumber = 0
     $ManifestItems = New-Object System.Collections.Generic.List[object]
+    $DryRunPreviewLines = New-Object System.Collections.Generic.List[string]
 
     # ==========================================================================
     # KHỐI 4: LOGIC XỬ LÝ CỐT LÕI (CORE WORKFLOW)
@@ -587,15 +699,15 @@ try {
 
     try {
         if ($SkippedReparseCount -gt 0) {
-            Write-LogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'INFO' -Message "Đã tự động bỏ qua $SkippedReparseCount thư mục liên kết (Junction/Symlink) để tránh vòng lặp."
+            Write-LogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'INFO' -Message "Đã tự động bỏ qua $SkippedReparseCount thư mục liên kết (Junction/Symlink) để tránh vòng lặp." -Quiet:$Quiet
         }
 
         if ($SkippedJunkCount -gt 0) {
-            Write-LogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'INFO' -Message "Đã tự động bỏ qua $SkippedJunkCount file rác hệ thống (Thumbs.db, desktop.ini, .DS_Store)."
+            Write-LogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'INFO' -Message "Đã tự động bỏ qua $SkippedJunkCount file rác hệ thống (Thumbs.db, desktop.ini, .DS_Store)." -Quiet:$Quiet
         }
 
         if ($TotalFiles -eq 0) {
-            Write-LogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'INFO' -Message "Không có file nào cần xử lý trong '$ResolvedUpdate'."
+            Write-LogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'INFO' -Message "Không có file nào cần xử lý trong '$ResolvedUpdate'." -Quiet:$Quiet
         }
 
         foreach ($SourceFile in $SourceFiles) {
@@ -623,7 +735,8 @@ try {
                         $srcStream.Dispose()
                         Test-PathAccessReadable -Path $TargetFile -IsDirectory $false
 
-                        Write-LogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'DRY-RUN' -Message "Dự kiến Backup '$TargetFile' ($OriginalLength bytes) -> '$BackupFile' và ghi đè từ '$($SourceFile.FullName)'."
+                        Write-LogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'DRY-RUN' -Message "Dự kiến Backup '$TargetFile' ($OriginalLength bytes) -> '$BackupFile' và ghi đè từ '$($SourceFile.FullName)'." -Quiet:$Quiet
+                        $DryRunPreviewLines.Add(("  [UPD] {0}  (bk -> {1})" -f $RelativePath, [System.IO.Path]::GetFileName($BackupFile)))
                         $UpdatedCount++
                     }
                     else {
@@ -644,7 +757,7 @@ try {
                                 throw "Verify Backup thất bại: Kích thước backup ($($BackupItem.Length) bytes) không khớp file gốc ($OriginalLength bytes)."
                             }
 
-                            Write-LogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'BACKUP' -Message "'$TargetFile' -> '$BackupFile' ($OriginalLength bytes, verified)"
+                            Write-LogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'BACKUP' -Message "'$TargetFile' -> '$BackupFile' ($OriginalLength bytes, verified)" -Quiet:$Quiet
 
                             # Bước 3: Ghi đè file mới sau khi backup đã an toàn
                             $overwriteAttempted = $true
@@ -677,14 +790,14 @@ try {
                                 if ($targetIntact) {
                                     try {
                                         Remove-FileSafe -Path $BackupFile
-                                        Write-LogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'INFO' -Message "File đích '$TargetFile' còn nguyên vẹn sau lỗi ghi đè; đã tự động dọn bản backup dư thừa '$BackupFile'."
+                                        Write-LogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'INFO' -Message "File đích '$TargetFile' còn nguyên vẹn sau lỗi ghi đè; đã tự động dọn bản backup dư thừa '$BackupFile'." -Quiet:$Quiet
                                     }
                                     catch {}
                                 }
                                 else {
                                     try {
                                         Copy-FileSafe -SourcePath $BackupFile -DestinationPath $TargetFile -PreserveMetadata
-                                        Write-LogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'INFO' -Message "Đã tự động khôi phục khẩn cấp '$TargetFile' từ '$BackupFile' sau khi ghi đè thất bại."
+                                        Write-LogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'INFO' -Message "Đã tự động khôi phục khẩn cấp '$TargetFile' từ '$BackupFile' sau khi ghi đè thất bại." -Quiet:$Quiet
                                     }
                                     catch {}
                                 }
@@ -692,7 +805,7 @@ try {
                             throw
                         }
 
-                        Write-LogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'UPDATED' -Message "'$TargetFile' <- '$($SourceFile.FullName)' ($($SourceFile.Length) bytes)"
+                        Write-LogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'UPDATED' -Message "'$TargetFile' <- '$($SourceFile.FullName)' ($($SourceFile.Length) bytes)" -Quiet:$Quiet
 
                         $UpdatedCount++
                         $SequenceNumber++
@@ -723,7 +836,8 @@ try {
                         $CheckedAncestor = Test-DirectoryWritableDryRun -PathToCheck $TargetDir -TargetRootNormalized $ResolvedTarget
 
                         $dirNote = if (@($MissingDirs).Count -gt 0) { " (sẽ tạo $(@($MissingDirs).Count) thư mục mới, thư mục gốc hiện có: '$CheckedAncestor')" } else { '' }
-                        Write-LogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'DRY-RUN' -Message "Dự kiến thêm file mới '$TargetFile' <- '$($SourceFile.FullName)'$dirNote."
+                        Write-LogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'DRY-RUN' -Message "Dự kiến thêm file mới '$TargetFile' <- '$($SourceFile.FullName)'$dirNote." -Quiet:$Quiet
+                        $DryRunPreviewLines.Add(("  [NEW] {0}" -f $RelativePath))
                         $NewFileCount++
                     }
                     else {
@@ -737,7 +851,7 @@ try {
                             throw "Verify file mới thất bại: Kích thước '$TargetFile' ($($AddedItem.Length) bytes) không khớp file nguồn ($($SourceFile.Length) bytes)."
                         }
 
-                        Write-LogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'NEW_FILE' -Message "'$TargetFile' <- '$($SourceFile.FullName)' ($($SourceFile.Length) bytes)"
+                        Write-LogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'NEW_FILE' -Message "'$TargetFile' <- '$($SourceFile.FullName)' ($($SourceFile.Length) bytes)" -Quiet:$Quiet
 
                         $NewFileCount++
                         $SequenceNumber++
@@ -792,6 +906,15 @@ try {
             }
         }
 
+        if ((-not $DryRun) -and (-not [string]::IsNullOrEmpty($HistoryIndexPath)) -and (($UpdatedCount -gt 0) -or ($NewFileCount -gt 0) -or ($ErrorCount -gt 0))) {
+            try {
+                $relLogFile = "{0}\{1}" -f $MonthFolderName, [System.IO.Path]::GetFileName($LogFilePath)
+                $historyLine = "{0} | UPDATE | {1} files ({2} upd, {3} new, {4} err) | {5}" -f $StartTime.ToString('yyyy-MM-dd HH:mm:ss'), $TotalFiles, $UpdatedCount, $NewFileCount, $ErrorCount, $relLogFile
+                [System.IO.File]::AppendAllText($HistoryIndexPath, $historyLine + [Environment]::NewLine, $Utf8BomEncoding)
+            }
+            catch {}
+        }
+
         $EndTime = Get-Date
         $ManifestDisplay = if ($ManifestWritten) { $ManifestFilePath } else { '(Không tạo - DRY-RUN hoặc chưa có thay đổi LIVE)' }
 
@@ -811,7 +934,28 @@ try {
         ) -join [Environment]::NewLine
 
         [System.IO.File]::AppendAllText($LogFilePath, $FooterText + [Environment]::NewLine, $Utf8BomEncoding)
-        Write-Host $FooterText -ForegroundColor Cyan
+        if ($Quiet) {
+            if ($DryRun) {
+                Write-Host ("[DRY-RUN] Target: {0}" -f $ResolvedTarget)
+                Write-Host ("Files: {0} (Update: {1}, New: {2}, Errors: {3})" -f $TotalFiles, $UpdatedCount, $NewFileCount, $ErrorCount)
+                $maxPreview = 20
+                $shown = 0
+                foreach ($pvLine in $DryRunPreviewLines) {
+                    if ($shown -ge $maxPreview) { break }
+                    Write-Host $pvLine
+                    $shown++
+                }
+                if ($DryRunPreviewLines.Count -gt $maxPreview) {
+                    Write-Host ("  ... (+{0} more files)" -f ($DryRunPreviewLines.Count - $maxPreview))
+                }
+            }
+            else {
+                Write-Host ("[DONE] Updated: {0} | New: {1} | Errors: {2}" -f $UpdatedCount, $NewFileCount, $ErrorCount)
+            }
+        }
+        else {
+            Write-Host $FooterText -ForegroundColor Cyan
+        }
     }
 }
 finally {
