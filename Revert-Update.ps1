@@ -46,7 +46,7 @@ param(
     [Parameter(Mandatory = $false, HelpMessage = "Chế độ chạy thử không ghi/xóa file thật")]
     [switch]$DryRun,
 
-    [Parameter(Mandatory = $false, HelpMessage = "Thư mục riêng lưu Log, Manifest và history.log")]
+    [Parameter(Mandatory = $false, HelpMessage = "Thư mục lưu Log và Manifest")]
     [string]$LogDir,
 
     [Parameter(Mandatory = $false, HelpMessage = "Chế độ hiển thị tối giản trên màn hình (vẫn ghi đủ chi tiết vào file Log)")]
@@ -616,7 +616,6 @@ if (-not [string]::IsNullOrEmpty($UpdateRoot)) {
 }
 
 $ResolvedLogDir = $null
-$TargetHistoryRoot = $null
 if (-not [string]::IsNullOrEmpty($LogDir)) {
     try {
         $ResolvedLogDir = [System.IO.Path]::GetFullPath($LogDir).TrimEnd('\', '/')
@@ -637,8 +636,6 @@ if (-not [string]::IsNullOrEmpty($LogDir)) {
         Write-Host "[PRE-FLIGHT ERROR] LogDir không được phép nằm bên trong TargetRoot: '$ResolvedLogDir'" -ForegroundColor Red
         exit 1
     }
-
-    $TargetHistoryRoot = Join-Path -Path $ResolvedLogDir -ChildPath (Get-TargetHistoryFolderName -ResolvedTargetPath $ResolvedTarget)
 }
 
 if ([string]::IsNullOrEmpty($ResolvedUpdate) -and [string]::IsNullOrEmpty($ResolvedLogDir) -and
@@ -648,11 +645,11 @@ if ([string]::IsNullOrEmpty($ResolvedUpdate) -and [string]::IsNullOrEmpty($Resol
 }
 
 $ManifestSearchDirs = New-Object System.Collections.Generic.List[string]
-if (-not [string]::IsNullOrEmpty($TargetHistoryRoot)) {
-    $ManifestSearchDirs.Add($TargetHistoryRoot)
+if (-not [string]::IsNullOrEmpty($ResolvedLogDir)) {
     $ManifestSearchDirs.Add($ResolvedLogDir)
 }
 if (-not [string]::IsNullOrEmpty($UpdateParentDir)) {
+    $ManifestSearchDirs.Add((Join-Path -Path $UpdateParentDir -ChildPath 'log'))
     $ManifestSearchDirs.Add($UpdateParentDir)
 }
 
@@ -829,15 +826,12 @@ try {
 
     $StartTime = Get-Date
     $LogTimestampBase = $StartTime.ToString('yyyyMMdd_HHmmss')
-    $MonthFolderName = $StartTime.ToString('yyyy-MM')
 
-    $HistoryIndexPath = $null
-    if (-not [string]::IsNullOrEmpty($TargetHistoryRoot)) {
-        $EffectiveLogDir = Join-Path -Path $TargetHistoryRoot -ChildPath $MonthFolderName
+    if (-not [string]::IsNullOrEmpty($ResolvedLogDir)) {
+        $EffectiveLogDir = $ResolvedLogDir
         if (-not (Test-Path -LiteralPath $EffectiveLogDir -PathType Container)) {
             [void][System.IO.Directory]::CreateDirectory($EffectiveLogDir)
         }
-        $HistoryIndexPath = Join-Path -Path $TargetHistoryRoot -ChildPath 'history.log'
     }
     elseif (-not [string]::IsNullOrEmpty($UpdateParentDir)) {
         $EffectiveLogDir = $UpdateParentDir
@@ -1071,15 +1065,6 @@ try {
     }
     else {
         'Fallback Timestamp Scan'
-    }
-
-    if ((-not $DryRun) -and (-not [string]::IsNullOrEmpty($HistoryIndexPath))) {
-        try {
-            $relLogFile = "{0}\{1}" -f $MonthFolderName, [System.IO.Path]::GetFileName($LogFilePath)
-            $historyLine = "{0} | REVERT | {1} files ({2} rest, {3} del, {4} err) | {5}" -f $StartTime.ToString('yyyy-MM-dd HH:mm:ss'), $OrderedPlanItems.Count, $RestoredCount, $RemovedNewCount, $ErrorCount, $relLogFile
-            [System.IO.File]::AppendAllText($HistoryIndexPath, $historyLine + [Environment]::NewLine, $Utf8BomEncoding)
-        }
-        catch {}
     }
 
     $EndTime = Get-Date

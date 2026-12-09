@@ -10,9 +10,11 @@ setlocal EnableExtensions
 set "TARGET_ROOT="
 set "UPDATE_ROOT="
 
-:: THU MUC LUU LOG, MANIFEST VA HISTORY.LOG (AN TRONG APPDATA):
-::   - De trong (set "LOG_DIR=") neu muon luu log canh UpdateRoot nhu kieu cu.
-set "LOG_DIR=%LOCALAPPDATA%\WinAppCache\history"
+:: THU MUC LUU LOG VA MANIFEST:
+::   - "AUTO" : Tu dong tao thu muc "log" nam NGAY CANH thu muc UpdateRoot (VD: ...\Web -> ...\log).
+::   - ""     : Luu truc tiep o thu muc cha cua UpdateRoot (khong tao thu muc con log).
+::   - Hoac nhap duong dan cu the neu muon luu o noi khac.
+set "LOG_DIR=AUTO"
 
 :: CHE DO HIEN THI GON (TRANG DEN, XEM TRUOC DRYRUN NGAY TREN MAN HINH):
 ::   - Giu "-Quiet" de hien thi gon; doi thanh "" de xem day du tung dong log.
@@ -66,17 +68,15 @@ if not defined UPDATE_ROOT (
 :: BUOC 2: XAC DINH TARGET_ROOT (TU NHO THEO TEN THU MUC NGUON)
 :: ==============================================================================
 call :GetLeafName UPDATE_ROOT UPDATE_LEAF
-set "TARGETS_STORE=%LOG_DIR%\_targets"
+set "TARGETS_STORE=%LOCALAPPDATA%\WinAppCache\_targets"
 set "TARGET_MEM_FILE=%TARGETS_STORE%\last_%UPDATE_LEAF%.txt"
 set "SAVED_TARGET="
 
 if defined TARGET_ROOT goto :TargetResolved
 
-if defined LOG_DIR (
-    if exist "%TARGET_MEM_FILE%" (
-        for /f "usebackq delims=" %%T in ("%TARGET_MEM_FILE%") do (
-            if not defined SAVED_TARGET set "SAVED_TARGET=%%T"
-        )
+if exist "%TARGET_MEM_FILE%" (
+    for /f "usebackq delims=" %%T in ("%TARGET_MEM_FILE%") do (
+        if not defined SAVED_TARGET set "SAVED_TARGET=%%T"
     )
 )
 echo Nguon  : %UPDATE_ROOT%
@@ -97,7 +97,6 @@ if defined TARGET_INPUT (
 
 if defined TARGET_ROOT set "TARGET_ROOT=%TARGET_ROOT:"=%"
 call :StripTrailingSlash TARGET_ROOT
-if defined LOG_DIR call :StripTrailingSlash LOG_DIR
 
 if not defined TARGET_ROOT (
     echo [CANCELLED] Chua chi dinh thu muc TargetRoot.
@@ -105,11 +104,20 @@ if not defined TARGET_ROOT (
     exit /b 1
 )
 
+:: ==============================================================================
+:: BUOC 3: XAC DINH THU MUC LOG (MAC DINH: THU MUC "log" NAM CANH UPDATE_ROOT)
+:: ==============================================================================
+if /i "%LOG_DIR%"=="AUTO" (
+    call :GetParentDir UPDATE_ROOT UPDATE_PARENT
+    call :SetSiblingLogDir UPDATE_PARENT LOG_DIR
+)
+if defined LOG_DIR call :StripTrailingSlash LOG_DIR
+
 set "ARG_LOGDIR="
 if defined LOG_DIR set ARG_LOGDIR=-LogDir "%LOG_DIR%"
 
 :: ==============================================================================
-:: BUOC 3: CHAY DRY-RUN PREVIEW -> CHAY LIVE (HOAC THEO DRY_RUN_FLAG)
+:: BUOC 4: CHAY DRY-RUN PREVIEW -> CHAY LIVE (HOAC THEO DRY_RUN_FLAG)
 :: ==============================================================================
 if /i not "%DRY_RUN_FLAG%"=="AUTO" goto :RunSingleMode
 
@@ -138,12 +146,38 @@ pause
 exit /b %EXIT_CODE%
 
 :SaveTargetMemory
-if not defined LOG_DIR exit /b 0
 if not exist "%TARGETS_STORE%" mkdir "%TARGETS_STORE%" >nul 2>&1
 (
     echo %TARGET_ROOT%
     echo %UPDATE_ROOT%
 )>"%TARGET_MEM_FILE%"
+exit /b 0
+
+:GetParentDir
+setlocal EnableDelayedExpansion
+set "p=!%~1!"
+for %%I in ("!p!") do set "par=%%~dpI"
+if "!par:~-1!"=="\" (
+    if not "!par:~3!"=="" set "par=!par:~0,-1!"
+)
+for /f "delims=" %%P in ("!par!") do (
+    endlocal
+    set "%~2=%%~P"
+)
+exit /b 0
+
+:SetSiblingLogDir
+setlocal EnableDelayedExpansion
+set "par=!%~1!"
+if "!par:~-1!"=="\" (
+    set "out=!par!log"
+) else (
+    set "out=!par!\log"
+)
+for /f "delims=" %%O in ("!out!") do (
+    endlocal
+    set "%~2=%%~O"
+)
 exit /b 0
 
 :GetLeafName

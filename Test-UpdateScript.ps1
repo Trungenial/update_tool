@@ -1149,31 +1149,31 @@ try {
     Assert-Condition -Condition $s32Ok -TestName "S32: Fallback Timestamp Scan (không có Manifest) khôi phục chính xác Api.dll_bk_* và Web.config_bk_*"
 
     # ==========================================================================
-    # KỊCH BẢN 33: -LogDir CẤU TRÚC KIỂU GIT (yyyy-MM + history.log) & REVERT KHÔNG CẦN UPDATEROOT
+    # KỊCH BẢN 33: -LogDir PHẲNG NGAY CẠNH UPDATEROOT (log\) & REVERT KHÔNG CẦN UPDATEROOT
     # ==========================================================================
     $s33 = New-IsolatedSandbox -Name 'Scenario33_LogDirAndNoUpdateRoot'
-    $s33LogDir = Join-Path $s33.Root 'HiddenHistory'
+    $s33LogDir = Join-Path $s33.Root 'log'
     Write-TestFile -Path (Join-Path $s33.Target 'app.f') -Content 'APP_V1'
     Write-TestFile -Path (Join-Path $s33.Update 'app.f') -Content 'APP_V2'
     Write-TestFile -Path (Join-Path $s33.Update 'Sub\new.f') -Content 'NEW_V2'
 
     $r33Up = Invoke-ScriptChildProcess -ScriptPath $DeployScript -Arguments @('-TargetRoot', "`"$($s33.Target)`"", '-UpdateRoot', "`"$($s33.Update)`"", '-LogDir', "`"$s33LogDir`"") -StdinLine 'YES'
-    # Xóa sạch thư mục UpdateRoot như sau khi cập nhật xong trên máy khách
+    # Xóa sạch thư mục UpdateRoot như sau khi cập nhật xong
     Remove-Item -LiteralPath $s33.Update -Recurse -Force
 
-    $s33HistFiles = @(Get-ChildItem -LiteralPath $s33LogDir -Recurse -Filter 'history.log' -File)
-    $s33HistText1 = if ($s33HistFiles.Count -eq 1) { [System.IO.File]::ReadAllText($s33HistFiles[0].FullName, [System.Text.Encoding]::UTF8) } else { '' }
-    $s33MonthDirs = @(Get-ChildItem -LiteralPath $s33LogDir -Recurse -Directory | Where-Object { $_.Name -match '^\d{4}-\d{2}$' })
+    $s33UpdLogs = @(Get-ChildItem -LiteralPath $s33LogDir -Filter 'UpdateLog_*.txt' -File)
+    $s33Manifests = @(Get-ChildItem -LiteralPath $s33LogDir -Filter 'UpdateManifest_*.json' -File)
+    $s33SubDirs = @(Get-ChildItem -LiteralPath $s33LogDir -Directory)
 
     # Revert chỉ truyền -TargetRoot và -LogDir (KHÔNG truyền -UpdateRoot!)
     $r33Rev = Invoke-ScriptChildProcess -ScriptPath $RevertScript -Arguments @('-TargetRoot', "`"$($s33.Target)`"", '-LogDir', "`"$s33LogDir`"") -StdinLine 'YES'
-    $s33HistText2 = if ($s33HistFiles.Count -eq 1) { [System.IO.File]::ReadAllText($s33HistFiles[0].FullName, [System.Text.Encoding]::UTF8) } else { '' }
+    $s33RevLogs = @(Get-ChildItem -LiteralPath $s33LogDir -Filter 'RevertLog_*.txt' -File)
 
     $s33Ok = ($r33Up.ExitCode -eq 0) -and ($r33Rev.ExitCode -eq 0) -and
-             ($s33MonthDirs.Count -eq 1) -and ($s33HistText1 -match '\| UPDATE \|') -and ($s33HistText2 -match '\| REVERT \|') -and
+             ($s33SubDirs.Count -eq 0) -and ($s33UpdLogs.Count -eq 1) -and ($s33Manifests.Count -eq 1) -and ($s33RevLogs.Count -eq 1) -and
              ([System.IO.File]::ReadAllText((Join-Path $s33.Target 'app.f')) -eq 'APP_V1') -and
              (-not (Test-Path -LiteralPath (Join-Path $s33.Target 'Sub\new.f')))
-    Assert-Condition -Condition $s33Ok -TestName "S33: -LogDir tạo cấu trúc <TargetKey>\yyyy-MM\ + history.log và Revert thành công khi UpdateRoot đã bị xóa"
+    Assert-Condition -Condition $s33Ok -TestName "S33: -LogDir lưu phẳng trực tiếp vào thư mục log\ cạnh UpdateRoot và Revert thành công khi UpdateRoot đã bị xóa"
 
     # ==========================================================================
     # KỊCH BẢN 34: CHẾ ĐỘ -Quiet (PREVIEW DRY-RUN GỌN TRÊN MÀN HÌNH, LOG FILE VẪN ĐẦY ĐỦ)
@@ -1236,9 +1236,8 @@ try {
     # Chỉ Revert FastAPIService -> Web phải giữ nguyên WEB_V2 và manifest Web vẫn còn active
     $r36RevApi = Invoke-ScriptChildProcess -ScriptPath $RevertScript -Arguments @('-TargetRoot', "`"$s36ApiTarget`"", '-LogDir', "`"$s36LogDir`"", '-Quiet') -StdinLine 'YES'
     $r36WebHist = Invoke-ScriptChildProcess -ScriptPath $RevertScript -Arguments @('-TargetRoot', "`"$s36WebTarget`"", '-LogDir', "`"$s36LogDir`"", '-ListHistory')
-    $s36SubDirs = @(Get-ChildItem -LiteralPath $s36LogDir -Directory)
 
-    $s36Ok = ($r36RevApi.ExitCode -eq 0) -and ($s36SubDirs.Count -eq 2) -and
+    $s36Ok = ($r36RevApi.ExitCode -eq 0) -and
              ([System.IO.File]::ReadAllText((Join-Path $s36ApiTarget 'bin\api.dll')) -eq 'API_V1') -and
              ([System.IO.File]::ReadAllText((Join-Path $s36WebTarget 'App_Data\w.f')) -eq 'WEB_V2') -and
              ($r36WebHist.StdOut -match '1 active')

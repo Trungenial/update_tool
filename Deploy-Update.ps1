@@ -34,7 +34,7 @@ param(
     [Parameter(Mandatory = $false, HelpMessage = "Chế độ chạy thử không ghi file thật")]
     [switch]$DryRun,
 
-    [Parameter(Mandatory = $false, HelpMessage = "Thư mục riêng lưu Log, Manifest và history.log (mặc định: thư mục cha của UpdateRoot)")]
+    [Parameter(Mandatory = $false, HelpMessage = "Thư mục lưu Log và Manifest (mặc định: thư mục cha của UpdateRoot)")]
     [string]$LogDir,
 
     [Parameter(Mandatory = $false, HelpMessage = "Chế độ hiển thị tối giản trên màn hình (vẫn ghi đủ chi tiết vào file Log)")]
@@ -626,21 +626,17 @@ try {
     $StartTime = Get-Date
     $SessionTimestamp = $StartTime.ToString('yyyyMMddHHmm')
     $LogTimestampBase = $StartTime.ToString('yyyyMMdd_HHmmss')
-    $MonthFolderName = $StartTime.ToString('yyyy-MM')
 
     $UpdateParentDir = Split-Path -Path $ResolvedUpdate -Parent
     if ([string]::IsNullOrEmpty($UpdateParentDir)) {
         $UpdateParentDir = $ResolvedUpdate
     }
 
-    $HistoryIndexPath = $null
     if (-not [string]::IsNullOrEmpty($ResolvedLogDir)) {
-        $TargetHistoryRoot = Join-Path -Path $ResolvedLogDir -ChildPath (Get-TargetHistoryFolderName -ResolvedTargetPath $ResolvedTarget)
-        $EffectiveLogDir = Join-Path -Path $TargetHistoryRoot -ChildPath $MonthFolderName
+        $EffectiveLogDir = $ResolvedLogDir
         if (-not (Test-Path -LiteralPath $EffectiveLogDir -PathType Container)) {
             [void][System.IO.Directory]::CreateDirectory($EffectiveLogDir)
         }
-        $HistoryIndexPath = Join-Path -Path $TargetHistoryRoot -ChildPath 'history.log'
     }
     else {
         $EffectiveLogDir = $UpdateParentDir
@@ -904,15 +900,6 @@ try {
                 $ErrorCount++
                 Write-LogLine -LogPath $LogFilePath -Encoding $Utf8BomEncoding -Tag 'ERROR' -Message "Không thể xuất file Transaction Manifest '$ManifestFilePath': $($_.Exception.Message)"
             }
-        }
-
-        if ((-not $DryRun) -and (-not [string]::IsNullOrEmpty($HistoryIndexPath)) -and (($UpdatedCount -gt 0) -or ($NewFileCount -gt 0) -or ($ErrorCount -gt 0))) {
-            try {
-                $relLogFile = "{0}\{1}" -f $MonthFolderName, [System.IO.Path]::GetFileName($LogFilePath)
-                $historyLine = "{0} | UPDATE | {1} files ({2} upd, {3} new, {4} err) | {5}" -f $StartTime.ToString('yyyy-MM-dd HH:mm:ss'), $TotalFiles, $UpdatedCount, $NewFileCount, $ErrorCount, $relLogFile
-                [System.IO.File]::AppendAllText($HistoryIndexPath, $historyLine + [Environment]::NewLine, $Utf8BomEncoding)
-            }
-            catch {}
         }
 
         $EndTime = Get-Date
