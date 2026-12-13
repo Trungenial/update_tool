@@ -1242,6 +1242,96 @@ try {
              ([System.IO.File]::ReadAllText((Join-Path $s36WebTarget 'App_Data\w.f')) -eq 'WEB_V2') -and
              ($r36WebHist.StdOut -match '1 active')
     Assert-Condition -Condition $s36Ok -TestName "S36: Tách biệt hoàn toàn lịch sử Web & FastAPIService trong cùng -LogDir (Revert API không ảnh hưởng Web)"
+
+    # ==========================================================================
+    # KỊCH BẢN 37: BẢN ĐÓNG GÓI 1 FILE DUY NHẤT (UpdateTool.bat ĐỘC LẬP KHÔNG CẦN FILE .PS1)
+    # ==========================================================================
+    $singleBatSrc = Join-Path $ScriptDir 'UpdateTool.bat'
+    if (Test-Path -LiteralPath $singleBatSrc -PathType Leaf) {
+        $s37Root = Join-Path $TestRoot 'Scenario37_SingleFileBat'
+        $s37SoloDir = Join-Path $s37Root 'SoloToolOnly'
+        $s37Target = Join-Path $s37Root 'TargetApp'
+        $s37Pkg = Join-Path $s37Root 'DevPkg'
+        $s37Web = Join-Path $s37Pkg 'Web'
+        foreach ($d in @($s37SoloDir, $s37Target, $s37Web)) { [void][System.IO.Directory]::CreateDirectory($d) }
+
+        Write-TestFile -Path (Join-Path $s37Target 'bin\Solo.dll') -Content 'SOLO_DLL_V1'
+        Write-TestFile -Path (Join-Path $s37Target 'App_Data\solo.f') -Content 'SOLO_F_V1'
+        Write-TestFile -Path (Join-Path $s37Web 'bin\Solo.dll') -Content 'SOLO_DLL_V2'
+        Write-TestFile -Path (Join-Path $s37Web 'App_Data\solo.f') -Content 'SOLO_F_V2'
+
+        $utf8NoBom37 = New-Object System.Text.UTF8Encoding($false)
+        $soloTemplate = [System.IO.File]::ReadAllText($singleBatSrc, $utf8NoBom37)
+
+        # 37a: Chạy UPDATE LIVE từ thư mục chỉ có duy nhất UpdateTool.bat
+        $soloUpdBat = Join-Path $s37SoloDir 'UpdateTool_Upd.bat'
+        $soloUpdText = $soloTemplate `
+            -replace '(?m)^set "MODE=[^"\r\n]*"', 'set "MODE=UPDATE"' `
+            -replace '(?m)^set "TARGET_ROOT=[^"\r\n]*"', ('set "TARGET_ROOT={0}"' -f $s37Target) `
+            -replace '(?m)^set "UPDATE_ROOT=[^"\r\n]*"', ('set "UPDATE_ROOT={0}"' -f $s37Web) `
+            -replace '(?m)^set "DRY_RUN_FLAG=[^"\r\n]*"', 'set "DRY_RUN_FLAG="' `
+            -replace '(?m)^pause\r?$', ''
+        [System.IO.File]::WriteAllText($soloUpdBat, $soloUpdText, $utf8NoBom37)
+
+        $psi37u = New-Object System.Diagnostics.ProcessStartInfo
+        $psi37u.FileName = 'cmd.exe'
+        $psi37u.Arguments = "/c `"$soloUpdBat`""
+        $psi37u.RedirectStandardOutput = $true
+        $psi37u.RedirectStandardError = $true
+        $psi37u.RedirectStandardInput = $true
+        $psi37u.UseShellExecute = $false
+        $psi37u.CreateNoWindow = $false
+        $p37u = New-Object System.Diagnostics.Process
+        $p37u.StartInfo = $psi37u
+        [void]$p37u.Start()
+        $p37u.StandardInput.WriteLine('YES')
+        $p37u.StandardInput.Close()
+        $null = $p37u.StandardOutput.ReadToEnd()
+        $null = $p37u.StandardError.ReadToEnd()
+        $p37u.WaitForExit()
+
+        $s37SibLog = Join-Path $s37Pkg 'log'
+        $s37aOk = ($p37u.ExitCode -eq 0) -and
+                  ([System.IO.File]::ReadAllText((Join-Path $s37Target 'bin\Solo.dll')) -eq 'SOLO_DLL_V2') -and
+                  (@(Get-ChildItem -LiteralPath (Join-Path $s37Target 'bin') -Filter 'Solo.dll_bk_*.bak' -File).Count -eq 1) -and
+                  (@(Get-ChildItem -LiteralPath $s37SibLog -Filter 'UpdateManifest_*.json' -File).Count -eq 1) -and
+                  (@(Get-ChildItem -LiteralPath $env:TEMP -Filter '_ut_DEPLOY_*.ps1' -File).Count -eq 0)
+        Assert-Condition -Condition $s37aOk -TestName "S37a: UpdateTool.bat 1 file độc lập cập nhật .dll (.bak), tạo log\ cạnh Web\ và tự xóa file tạm" -Detail "ExitCode=$($p37u.ExitCode)"
+
+        # 37b: Chạy REVERT LIVE từ thư mục chỉ có duy nhất UpdateTool.bat
+        $soloRevBat = Join-Path $s37SoloDir 'UpdateTool_Rev.bat'
+        $soloRevText = $soloTemplate `
+            -replace '(?m)^set "MODE=[^"\r\n]*"', 'set "MODE=REVERT"' `
+            -replace '(?m)^set "TARGET_ROOT=[^"\r\n]*"', ('set "TARGET_ROOT={0}"' -f $s37Target) `
+            -replace '(?m)^set "UPDATE_ROOT=[^"\r\n]*"', ('set "UPDATE_ROOT={0}"' -f $s37Web) `
+            -replace '(?m)^set "DRY_RUN_FLAG=[^"\r\n]*"', 'set "DRY_RUN_FLAG="' `
+            -replace '(?m)^pause\r?$', ''
+        [System.IO.File]::WriteAllText($soloRevBat, $soloRevText, $utf8NoBom37)
+
+        $psi37r = New-Object System.Diagnostics.ProcessStartInfo
+        $psi37r.FileName = 'cmd.exe'
+        $psi37r.Arguments = "/c `"$soloRevBat`""
+        $psi37r.RedirectStandardOutput = $true
+        $psi37r.RedirectStandardError = $true
+        $psi37r.RedirectStandardInput = $true
+        $psi37r.UseShellExecute = $false
+        $psi37r.CreateNoWindow = $false
+        $p37r = New-Object System.Diagnostics.Process
+        $p37r.StartInfo = $psi37r
+        [void]$p37r.Start()
+        $p37r.StandardInput.WriteLine('YES')
+        $p37r.StandardInput.Close()
+        $null = $p37r.StandardOutput.ReadToEnd()
+        $null = $p37r.StandardError.ReadToEnd()
+        $p37r.WaitForExit()
+
+        $s37bOk = ($p37r.ExitCode -eq 0) -and
+                  ([System.IO.File]::ReadAllText((Join-Path $s37Target 'bin\Solo.dll')) -eq 'SOLO_DLL_V1') -and
+                  ([System.IO.File]::ReadAllText((Join-Path $s37Target 'App_Data\solo.f')) -eq 'SOLO_F_V1') -and
+                  (@(Get-ChildItem -LiteralPath $s37SibLog -Filter 'RevertLog_*.txt' -File).Count -eq 1) -and
+                  (@(Get-ChildItem -LiteralPath $env:TEMP -Filter '_ut_REVERT_*.ps1' -File).Count -eq 0)
+        Assert-Condition -Condition $s37bOk -TestName "S37b: UpdateTool.bat 1 file độc lập hoàn tác về V1, ghi RevertLog vào log\ và tự xóa file tạm" -Detail "ExitCode=$($p37r.ExitCode)"
+    }
 }
 finally {
     Write-Host ""
